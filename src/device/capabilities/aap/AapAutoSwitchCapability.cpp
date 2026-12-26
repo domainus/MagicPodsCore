@@ -313,6 +313,14 @@ namespace MagicPodsCore
         return std::make_pair(FormatMacBytes(data.data() + 6, true), static_cast<uint8_t>(data[12]));
     }
 
+    std::optional<std::string> AapAutoSwitchCapability::ParseSmartRoutingSenderMac(
+        const std::vector<unsigned char>& data)
+    {
+        if (!HasAapHeader(data) || data[4] != OPCODE_SMART_ROUTING_RESP || data.size() < 14)
+            return std::nullopt;
+        return FormatMacBytes(data.data() + 6, true);
+    }
+
     bool AapAutoSwitchCapability::IsSmartRoutingOwnershipRelease(const std::vector<unsigned char>& data)
     {
         if (!HasAapHeader(data) || data[4] != OPCODE_SMART_ROUTING_RESP || data.size() <= 14)
@@ -427,7 +435,7 @@ namespace MagicPodsCore
         }
     }
 
-    void AapAutoSwitchCapability::HandleRemoteOwnershipYield(const char* reason)
+    void AapAutoSwitchCapability::HandleRemoteOwnershipYield(const char* reason, bool vacateSlot)
     {
         const auto settings = LoadSettings();
         if (!settings.enabled)
@@ -441,9 +449,41 @@ namespace MagicPodsCore
             ++_debounceGeneration;
         }
 
+        device.SendRawData(BuildOwnsConnectionPacket(false));
+
+        if (previouslyOwned && settings.pauseOnExternalTakeover)
+        {
+            Logger::Info("%s: pausing local media after peer takeover", device.GetName().c_str());
+            device.PauseMedia();
+        }
+
+        if (vacateSlot)
+        {
+            // Another Linux MagicPods host took ownership: vacate this AirPods multipoint ACL slot
+            // after a brief grace window so iPhone/Mac keeps the 2nd H2 multipoint slot.
+            Logger::Info("%s: another Linux MagicPods host took over (%s), vacating multipoint slot for Apple devices",
+                         device.GetName().c_str(), reason);
+            std::weak_ptr<Device> weakDevice = device.weak_from_this();
+            std::thread([this, weakDevice]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                auto locked = weakDevice.lock();
+                if (!locked)
+                    return;
+                if (_ownsConnection.load() || !device.GetConnected())
+                    return;
+                if (device.IsHeadTrackingActive())
+                    return;
+                try {
+                    device.DisconnectAsync([](const sdbus::Error*) {});
+                } catch (const sdbus::Error& e) {
+                    Logger::Debug("%s: vacate DisconnectAsync failed: %s", device.GetName().c_str(), e.what());
+                }
+            }).detach();
+            return;
+        }
+
         Logger::Info("%s: yielding audio to Apple peer (%s), keeping multipoint ACL + A2DP idle",
                      device.GetName().c_str(), reason);
-        device.SendRawData(BuildOwnsConnectionPacket(false));
         if (auto audioClient = device.GetAudioClient())
         {
             if (!audioClient->GetSinkInfoByName("spatialpods_virtual_71").has_value())
@@ -452,12 +492,6 @@ namespace MagicPodsCore
                 if (auto card = audioClient->GetCardInfoByName(cardName); card.has_value())
                     audioClient->SwitchCardToSpeakers(card.value());
             }
-        }
-
-        if (previouslyOwned && settings.pauseOnExternalTakeover)
-        {
-            Logger::Info("%s: pausing local media after Apple peer takeover", device.GetName().c_str());
-            device.PauseMedia();
         }
     }
 
@@ -516,15 +550,24 @@ namespace MagicPodsCore
             const auto& [mac, type] = parsed.value();
             if (type != 0 && !selfMac.empty() && mac != selfMac)
             {
-                Logger::Info("%s: Apple peer %s became active audio source (type=%u)",
-                             device.GetName().c_str(), mac.c_str(), static_cast<unsigned>(type));
-                HandleRemoteOwnershipYield("TiPi AudioSource");
+                bool isLinuxPeer = false;
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    isLinuxPeer = _linuxPeers.find(mac) != _linuxPeers.end();
+                }
+                Logger::Info("%s: peer %s became active audio source (type=%u, linuxPeer=%s)",
+                             device.GetName().c_str(), mac.c_str(), static_cast<unsigned>(type),
+                             isLinuxPeer ? "true" : "false");
+                HandleRemoteOwnershipYield("TiPi AudioSource", isLinuxPeer);
             }
             return;
         }
 
         if (opcode == OPCODE_SMART_ROUTING_RESP)
         {
+            const auto senderOpt = ParseSmartRoutingSenderMac(data);
+            const std::string senderMac = senderOpt.value_or("");
+
             std::string printable;
             if (data.size() > 14)
             {
@@ -537,16 +580,26 @@ namespace MagicPodsCore
                         printable.push_back(' ');
                 }
             }
-            Logger::Info("%s: TiPi SmartRoutingResp: %s", device.GetName().c_str(), printable.c_str());
+            Logger::Info("%s: TiPi SmartRoutingResp from %s: %s",
+                         device.GetName().c_str(), senderMac.c_str(), printable.c_str());
+
+            bool isLinuxPeer = false;
+            if (!senderMac.empty())
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                if (printable.find("LinuxPC") != std::string::npos)
+                    _linuxPeers.insert(senderMac);
+                isLinuxPeer = _linuxPeers.find(senderMac) != _linuxPeers.end();
+            }
 
             if (IsSmartRoutingOwnershipRelease(data))
             {
-                HandleRemoteOwnershipYield("TiPi SetOwnershipToFalse");
+                HandleRemoteOwnershipYield("TiPi SetOwnershipToFalse", isLinuxPeer);
             }
             else if (printable.find("YES") != std::string::npos &&
                      (!device.GetAudioClient() || !device.GetAudioClient()->HasActivePlayback()))
             {
-                HandleRemoteOwnershipYield("TiPi peer streaming while local idle");
+                HandleRemoteOwnershipYield("TiPi peer streaming while local idle", isLinuxPeer);
             }
             return;
         }
@@ -802,6 +855,7 @@ namespace MagicPodsCore
                     {
                         std::lock_guard<std::mutex> lock(_mutex);
                         _connectedPeers.clear();
+                        _linuxPeers.clear();
                     }
                     CancelIdleRelease();
                 }

@@ -1048,9 +1048,11 @@ bool TestsAapBle::TestAutoSwitchTipiPackets()
     if (hijack.size() != 112 || hijack[4] != 0x10 || hijack[6] != 0xFF || hijack[11] != 0xAA || hijack[12] != 0x62)
         return false;
 
-    // 0x11 SMART_ROUTING_RESP ownership release detection
+    // 0x11 SMART_ROUTING_RESP sender MAC & ownership release detection
     std::vector<unsigned char> releaseResp = hijack;
     releaseResp[4] = 0x11;
+    if (AapAutoSwitchCapability::ParseSmartRoutingSenderMac(releaseResp) != std::optional<std::string>{"AA:BB:CC:DD:EE:FF"})
+        return false;
     if (!AapAutoSwitchCapability::IsSmartRoutingOwnershipRelease(releaseResp))
         return false;
 
