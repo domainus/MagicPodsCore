@@ -1,0 +1,59 @@
+name: Build & Test MagicPodsCore
+
+on:
+  push:
+    branches: [master, feat/airpods-head-tracking, feat/auto-switch]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build portable Release binary via Dockerfile
+        run: |
+          mkdir -p out
+          DOCKER_BUILDKIT=1 docker build --output type=local,dest=out .
+          chmod +x out/magicpodscore
+          readelf -d out/magicpodscore | grep -E 'RUNPATH|RPATH' | grep -F '$ORIGIN/lib'
+          sha256sum out/magicpodscore > out/magicpodscore.sha256
+
+      - name: Run unit tests (Debug build inside system_stage)
+        run: |
+          DOCKER_BUILDKIT=1 docker build --target system_stage -t magicpodscore-ci-env .
+          docker run --rm -v "$PWD:/app" magicpodscore-ci-env bash -lc '
+            set -euo pipefail
+            cd /app
+            cmake -S . -B build-test -DCMAKE_BUILD_TYPE=Debug
+            cmake --build build-test -j"$(nproc)"
+            set +e
+            ./build-test/magicpodscore --test > /tmp/tests.out 2>&1
+            set -e
+            grep -E "TestBleInEarDetection|TestAutoSwitchStreamFilter|TestAutoSwitchStateMachine|TestAutoSwitchTipiPackets" /tmp/tests.out
+            grep -q "TestBleInEarDetection.*: PASS" /tmp/tests.out
+            grep -q "TestAutoSwitchStreamFilter.*: PASS" /tmp/tests.out
+            grep -q "TestAutoSwitchStateMachine.*: PASS" /tmp/tests.out
+            grep -q "TestAutoSwitchTipiPackets.*: PASS" /tmp/tests.out
+          '
+
+      - name: Upload magicpodscore artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: magicpodscore-linux-x86_64
+          path: |
+            out/magicpodscore
+            out/magicpodscore.sha256
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/magicpodscore
+            out/magicpodscore.sha256
