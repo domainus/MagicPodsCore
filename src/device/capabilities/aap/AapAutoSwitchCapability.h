@@ -80,6 +80,8 @@ namespace MagicPodsCore
         std::atomic<uint64_t> _tipiInitGeneration{0};
         size_t _streamStartedEventId{0};
         size_t _playbackActiveEventId{0};
+        size_t _mprisStartedEventId{0};
+        size_t _mprisStoppedEventId{0};
         size_t _externalTakeoverEventId{0};
         size_t _connectedEventId{0};
         size_t _headTrackingEventId{0};
@@ -90,7 +92,7 @@ namespace MagicPodsCore
         void EvaluateTakeover(uint32_t streamIndex);
         void ScheduleIdleReleaseIfNeeded();
         void CancelIdleRelease();
-        void ScheduleIdleOwnershipRelease();
+        void ScheduleIdleOwnershipRelease(bool fromMprisPause = false);
         void CancelIdleOwnershipRelease();
         void ScheduleTipiFeatureFlags();
         void NotifyPeersStreamingState(bool streaming);

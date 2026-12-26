@@ -6,6 +6,7 @@
 #include "Logger.h"
 
 #include <algorithm>
+#include <map>
 
 namespace MagicPodsCore
 {
@@ -17,6 +18,68 @@ namespace MagicPodsCore
         constexpr auto MPRIS_PATH = "/org/mpris/MediaPlayer2";
         constexpr auto MPRIS_PLAYER_INTERFACE = "org.mpris.MediaPlayer2.Player";
         constexpr auto MPRIS_SERVICE_PREFIX = "org.mpris.MediaPlayer2.";
+        constexpr auto KDECONNECT_MPRIS_PREFIX = "org.mpris.MediaPlayer2.kdeconnect.";
+    }
+
+    MediaController::MediaController()
+    {
+        StartMprisWatcher();
+    }
+
+    MediaController::~MediaController()
+    {
+        if (_watchBus)
+        {
+            _watchBus->leaveEventLoop();
+            _mprisMatchSlot.reset();
+            _watchBus.reset();
+        }
+    }
+
+    void MediaController::StartMprisWatcher()
+    {
+        try
+        {
+            _watchBus = sdbus::createSessionBusConnection();
+            _mprisMatchSlot = _watchBus->addMatch(
+                "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2',arg0='org.mpris.MediaPlayer2.Player'",
+                [this](sdbus::Message& msg)
+                {
+                    try
+                    {
+                        std::string iface;
+                        std::map<std::string, sdbus::Variant> changed;
+                        std::vector<std::string> invalidated;
+                        msg >> iface >> changed >> invalidated;
+                        if (iface != MPRIS_PLAYER_INTERFACE)
+                            return;
+                        auto it = changed.find("PlaybackStatus");
+                        if (it == changed.end())
+                            return;
+                        const std::string status = it->second.get<std::string>();
+                        if (status == "Playing")
+                        {
+                            if (IsAnyPlayerPlaying())
+                                _onPlaybackStartedEvent.FireEvent(true);
+                        }
+                        else if (status == "Paused" || status == "Stopped")
+                        {
+                            if (!IsAnyPlayerPlaying())
+                                _onPlaybackStoppedEvent.FireEvent(true);
+                        }
+                    }
+                    catch (const sdbus::Error&)
+                    {
+                    }
+                });
+            _watchBus->enterEventLoopAsync();
+        }
+        catch (const sdbus::Error& error)
+        {
+            Logger::Warn("Failed to start MPRIS playback watcher: %s", error.getMessage().c_str());
+            _mprisMatchSlot.reset();
+            _watchBus.reset();
+        }
     }
 
     bool MediaController::Connect()
@@ -51,11 +114,42 @@ namespace MagicPodsCore
 
         for (const auto& serviceName : serviceNames)
         {
-            if (serviceName.starts_with(MPRIS_SERVICE_PREFIX))
+            if (serviceName.starts_with(MPRIS_SERVICE_PREFIX) &&
+                !serviceName.starts_with(KDECONNECT_MPRIS_PREFIX))
                 playerNames.push_back(serviceName);
         }
 
         return playerNames;
+    }
+
+    bool MediaController::IsAnyPlayerPlaying()
+    {
+        std::lock_guard lock{_mutex};
+
+        if (!Connect())
+            return false;
+
+        try
+        {
+            for (const auto& playerName : GetPlayerNames())
+            {
+                try
+                {
+                    auto playerProxy = sdbus::createProxy(*_sessionBus, playerName, MPRIS_PATH);
+                    std::string playbackStatus = playerProxy->getProperty("PlaybackStatus")
+                        .onInterface(MPRIS_PLAYER_INTERFACE);
+                    if (playbackStatus == "Playing")
+                        return true;
+                }
+                catch (const sdbus::Error&)
+                {
+                }
+            }
+        }
+        catch (const sdbus::Error&)
+        {
+        }
+        return false;
     }
 
     bool MediaController::WasPaused(const std::string& playerName) const

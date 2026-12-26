@@ -162,12 +162,13 @@ namespace MagicPodsCore
                 Logger::Info("%s: starting warm TiPi multipoint A2DP reclaim", self->GetName().c_str());
             } else {
                 // Cold takeover: open L2CAP PSM 0x1001 first (no BR/EDR paging race against BlueZ),
-                // then immediately claim AAP ownership before bringing up A2DP so AirPods accept
-                // A2DP on the very first attempt without stalling.
+                // then immediately enable TiPi notifications + claim AAP ownership before bringing up A2DP
+                // so AirPods emit 0x2E immediately and accept A2DP without stalling.
                 Logger::Info("%s: starting fast AAP 0x1001 + ownership + A2DP takeover", self->GetName().c_str());
                 self->_hasEstablishedSession.store(false);
                 if (self->TryStartClient()) {
                     self->SendRawData(AapAutoSwitchCapability::BuildTipiFeatureFlagsPacket());
+                    self->SendRawData({0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF, 0xFF, 0xFF, 0xFF});
                     self->SendRawData(AapAutoSwitchCapability::BuildOwnsConnectionPacket(true));
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 } else {
@@ -175,22 +176,34 @@ namespace MagicPodsCore
                 }
             }
 
-            auto profilePromise = std::make_shared<std::promise<bool>>();
-            auto profileFuture = profilePromise->get_future();
-            auto profileDone = std::make_shared<std::atomic<bool>>(false);
-            try {
-                self->ConnectProfileAsync(A2DP_SINK_UUID, [profilePromise, profileDone](const sdbus::Error* err) {
+            auto tryConnectA2dp = [&]() -> bool {
+                auto profilePromise = std::make_shared<std::promise<bool>>();
+                auto profileFuture = profilePromise->get_future();
+                auto profileDone = std::make_shared<std::atomic<bool>>(false);
+                try {
+                    self->ConnectProfileAsync(A2DP_SINK_UUID, [profilePromise, profileDone](const sdbus::Error* err) {
+                        const bool ok = (err == nullptr) || (err->getName() == "org.bluez.Error.AlreadyConnected");
+                        if (!profileDone->exchange(true))
+                            profilePromise->set_value(ok);
+                    });
+                } catch (const sdbus::Error& e) {
+                    Logger::Warn("%s: ConnectProfile(A2DP) threw: %s", self->GetName().c_str(), e.what());
                     if (!profileDone->exchange(true))
-                        profilePromise->set_value(err == nullptr);
-                });
-            } catch (const sdbus::Error& e) {
-                Logger::Warn("%s: ConnectProfile(A2DP) threw: %s", self->GetName().c_str(), e.what());
-                if (!profileDone->exchange(true))
-                    profilePromise->set_value(false);
-            }
+                        profilePromise->set_value(false);
+                }
 
-            bool a2dpOk = (profileFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready) &&
-                          profileFuture.get();
+                return (profileFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready) &&
+                       profileFuture.get();
+            };
+
+            bool a2dpOk = tryConnectA2dp();
+
+            // Retry ConnectProfile(A2DP) briefly if ACL is connected but the first A2DP call raced
+            // with OwnsConnection=1 or the previous host releasing A2DP.
+            for (int retry = 0; !a2dpOk && self->GetConnected() && retry < 2; ++retry) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                a2dpOk = tryConnectA2dp();
+            }
 
             if (!a2dpOk && !self->GetConnected()) {
                 Logger::Debug("%s: ConnectProfile(A2DP) failed, falling back to Device1.Connect()", self->GetName().c_str());
