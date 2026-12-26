@@ -471,8 +471,6 @@ namespace MagicPodsCore
                     return;
                 if (_ownsConnection.load() || !device.GetConnected())
                     return;
-                if (device.IsHeadTrackingActive())
-                    return;
                 try {
                     device.DisconnectAsync([](const sdbus::Error*) {});
                 } catch (const sdbus::Error& e) {
