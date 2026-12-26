@@ -742,6 +742,12 @@ namespace MagicPodsCore
         if (role == "event" || role == "notification")
             return false;
 
+        const std::string binary = toLower(info.processBinary);
+        // Ignore Steam client UI sound effects (menu clicks, sleep/shutdown chimes).
+        // Actual games run under their own binaries, and Store trailers play via steamwebhelper.
+        if (binary == "steam" || binary == "steamui")
+            return false;
+
         const std::string app = toLower(info.applicationName);
         if (app == "libcanberra" || app == "notification" || app == "speech-dispatcher-dummy" ||
             app == "pods" ||

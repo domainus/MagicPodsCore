@@ -548,10 +548,83 @@ namespace MagicPodsCore
         }
     }
 
+    void AapAutoSwitchCapability::StartSystemPowerWatcher()
+    {
+        try
+        {
+            _systemBus = sdbus::createSystemBusConnection();
+            _prepareForSleepSlot = _systemBus->addMatch(
+                "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep',path='/org/freedesktop/login1'",
+                [this](sdbus::Message& msg)
+                {
+                    try
+                    {
+                        bool goingToSleep = false;
+                        msg >> goingToSleep;
+                        OnSystemPowerTransition(goingToSleep, "sleep");
+                    }
+                    catch (const sdbus::Error&)
+                    {
+                    }
+                });
+            _prepareForShutdownSlot = _systemBus->addMatch(
+                "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForShutdown',path='/org/freedesktop/login1'",
+                [this](sdbus::Message& msg)
+                {
+                    try
+                    {
+                        bool goingDown = false;
+                        msg >> goingDown;
+                        OnSystemPowerTransition(goingDown, "shutdown");
+                    }
+                    catch (const sdbus::Error&)
+                    {
+                    }
+                });
+            _systemBus->enterEventLoopAsync();
+        }
+        catch (const sdbus::Error& error)
+        {
+            Logger::Warn("Failed to start systemd-logind power watcher: %s", error.getMessage().c_str());
+            _prepareForSleepSlot.reset();
+            _prepareForShutdownSlot.reset();
+            _systemBus.reset();
+        }
+    }
+
+    void AapAutoSwitchCapability::OnSystemPowerTransition(bool entering, const char* kind)
+    {
+        if (entering)
+        {
+            _systemPowerTransition.store(true);
+            ++_debounceGeneration;
+            ++_tipiInitGeneration;
+            CancelIdleRelease();
+            CancelIdleOwnershipRelease();
+            Logger::Info("%s: system entering %s, suppressing autoSwitch and releasing AAP ownership",
+                         device.GetName().c_str(), kind);
+            if (device.GetConnected() && _ownsConnection.exchange(false))
+            {
+                device.SendRawData(BuildOwnsConnectionPacket(false));
+            }
+        }
+        else
+        {
+            _systemPowerTransition.store(false);
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _stateMachine.OnExternalTakeover(AapAutoSwitchStateMachine::Clock::now());
+                ++_debounceGeneration;
+            }
+            Logger::Info("%s: system resumed from %s (5s autoSwitch wake cooldown)",
+                         device.GetName().c_str(), kind);
+        }
+    }
+
     void AapAutoSwitchCapability::HandleRemoteOwnershipYield(const char* reason, bool vacateSlot)
     {
         const auto settings = LoadSettings();
-        if (!settings.enabled)
+        if (!settings.enabled || _systemPowerTransition.load())
             return;
 
         const bool previouslyOwned = _ownsConnection.exchange(false);
@@ -869,7 +942,7 @@ namespace MagicPodsCore
     void AapAutoSwitchCapability::EvaluateTakeover(uint32_t streamIndex)
     {
         const auto settings = LoadSettings();
-        if (!settings.enabled)
+        if (!settings.enabled || _systemPowerTransition.load())
             return;
 
         auto audioClient = device.GetAudioClient();
@@ -970,6 +1043,8 @@ namespace MagicPodsCore
             _streamStartedEventId = audioClient->GetPlaybackStreamStartedEvent().Subscribe(
                 [this](size_t, uint32_t streamIndex)
                 {
+                    if (_systemPowerTransition.load())
+                        return;
                     CancelIdleRelease();
                     CancelIdleOwnershipRelease();
                     uint64_t gen = 0;
@@ -1008,6 +1083,8 @@ namespace MagicPodsCore
             _mprisStartedEventId = mediaController->GetPlaybackStartedEvent().Subscribe(
                 [this](size_t, bool)
                 {
+                    if (_systemPowerTransition.load())
+                        return;
                     CancelIdleRelease();
                     CancelIdleOwnershipRelease();
                     uint64_t gen = 0;
@@ -1086,6 +1163,8 @@ namespace MagicPodsCore
                     ScheduleIdleReleaseIfNeeded();
             });
 
+        StartSystemPowerWatcher();
+
         // If the AirPods were already connected when magicpodscore started, the
         // ConnectedPropertyChanged event will not fire; initialize TiPi flags and
         // release idle ownership immediately so Apple devices are not locked out.
@@ -1105,6 +1184,13 @@ namespace MagicPodsCore
         ++_tipiInitGeneration;
         ++_ownershipIdleGeneration;
         ++_idleGeneration;
+        if (_systemBus)
+        {
+            _systemBus->leaveEventLoop();
+            _prepareForSleepSlot.reset();
+            _prepareForShutdownSlot.reset();
+            _systemBus.reset();
+        }
         if (auto audioClient = device.GetAudioClient())
         {
             if (_streamStartedEventId != 0)

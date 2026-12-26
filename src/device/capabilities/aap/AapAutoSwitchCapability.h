@@ -36,7 +36,7 @@ namespace MagicPodsCore
     public:
         using Clock = std::chrono::steady_clock;
 
-        static constexpr std::chrono::milliseconds PLAYBACK_DEBOUNCE{100};
+        static constexpr std::chrono::milliseconds PLAYBACK_DEBOUNCE{250};
         static constexpr std::chrono::seconds EXTERNAL_TAKEOVER_COOLDOWN{5};
         static constexpr std::chrono::seconds FAILED_TAKEOVER_BACKOFF{15};
         static constexpr std::chrono::seconds BLE_IN_EAR_MAX_AGE{15};
@@ -74,6 +74,10 @@ namespace MagicPodsCore
         std::set<std::string> _connectedPeers{};
         std::set<std::string> _linuxPeers{};
         std::atomic<bool> _ownsConnection{false};
+        std::atomic<bool> _systemPowerTransition{false};
+        std::unique_ptr<sdbus::IConnection> _systemBus{};
+        sdbus::Slot _prepareForSleepSlot{};
+        sdbus::Slot _prepareForShutdownSlot{};
         std::atomic<uint64_t> _debounceGeneration{0};
         std::atomic<uint64_t> _idleGeneration{0};
         std::atomic<uint64_t> _ownershipIdleGeneration{0};
@@ -99,6 +103,8 @@ namespace MagicPodsCore
         void SendTipiShowUiToPeers();
         void SendTipiHijackToPeers();
         void HandleRemoteOwnershipYield(const char* reason, bool vacateSlot = false);
+        void StartSystemPowerWatcher();
+        void OnSystemPowerTransition(bool entering, const char* kind);
 
     protected:
         nlohmann::json CreateJsonBody() override;

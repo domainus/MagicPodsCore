@@ -933,6 +933,18 @@ bool TestsAapBle::TestAutoSwitchStreamFilter()
     effectOutput.nodeName = "effect_output.spatializer";
     effectOutput.mediaName = "Virtual Headphone Surround";
 
+    SinkInputInfo steamUiChime{};
+    steamUiChime.corked = false;
+    steamUiChime.muted = false;
+    steamUiChime.applicationName = "Steam";
+    steamUiChime.processBinary = "steam";
+
+    SinkInputInfo steamTrailer{};
+    steamTrailer.corked = false;
+    steamTrailer.muted = false;
+    steamTrailer.applicationName = "Steam";
+    steamTrailer.processBinary = "steamwebhelper";
+
     SinkInputInfo clientlessFilter = gameStream;
     clientlessFilter.hasClient = false;
 
@@ -945,6 +957,8 @@ bool TestsAapBle::TestAutoSwitchStreamFilter()
            !PulseAudioClient::IsAutoSwitchTriggerStream(podsKeepalive) &&
            !PulseAudioClient::IsAutoSwitchTriggerStream(blipIdle) &&
            !PulseAudioClient::IsAutoSwitchTriggerStream(effectOutput) &&
+           !PulseAudioClient::IsAutoSwitchTriggerStream(steamUiChime) &&
+           PulseAudioClient::IsAutoSwitchTriggerStream(steamTrailer) &&
            !PulseAudioClient::IsAutoSwitchTriggerStream(clientlessFilter);
 }
 
