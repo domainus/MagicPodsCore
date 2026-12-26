@@ -34,17 +34,221 @@
 #include "capabilities/aap/AapHearingProtectionStrengthCapability.h"
 #include "capabilities/aap/AapOptimizedChargeCapability.h"
 #include "capabilities/aap/AapSleepDetectionCapability.h"
+#include "capabilities/aap/AapAutoSwitchCapability.h"
 #include "sdk/aap/setters/AapInit.h"
 #include "sdk/aap/setters/AapInitExt.h"
 #include "sdk/aap/setters/AapEnableNotifications.h"
 #include "sdk/aap/setters/AapPrivateKeys.h"
 #include "capabilities/cmn/CmnBluetoothCodecCapability.h"
 
+#include <future>
+#include <thread>
+
 namespace MagicPodsCore
 {
+    namespace
+    {
+        constexpr const char* A2DP_SINK_UUID = "0000110b-0000-1000-8000-00805f9b34fb";
+    }
+
     void AapDevice::OnResponseDataReceived(const std::vector<unsigned char> &data)
     {
+        _hasEstablishedSession.store(true);
         _onResponseDataRecived.FireEvent(data);
+    }
+
+    bool AapDevice::ShouldRestartClientAfterConnectionLost() const
+    {
+        // When auto-switch is enabled and we already had a live AAP session,
+        // a sudden L2CAP 0x1001 drop usually means an iPhone/Mac took over the
+        // AirPods. Yield instead of retrying 0x1001 and fighting Apple.
+        if (_autoSwitchYieldEnabled.load() && _hasEstablishedSession.load())
+            return false;
+        return true;
+    }
+
+    void AapDevice::OnClientConnectionLost()
+    {
+        if (IsLocalDisconnectRequested())
+        {
+            _hasEstablishedSession.store(false);
+            return;
+        }
+        if (_autoSwitchYieldEnabled.load() && _hasEstablishedSession.exchange(false))
+        {
+            Logger::Info("%s: AAP session dropped by remote peer (yielding to external host)", GetName().c_str());
+            _onExternalTakeoverEvent.FireEvent(true);
+        }
+    }
+
+    void AapDevice::OnDeviceDisconnected(bool wasLocalDisconnect)
+    {
+        const bool hadSession = _hasEstablishedSession.exchange(false);
+        if (!wasLocalDisconnect && hadSession)
+        {
+            Logger::Info("%s: Bluetooth link dropped externally (Apple device takeover)", GetName().c_str());
+            _onExternalTakeoverEvent.FireEvent(true);
+        }
+    }
+
+    void AapDevice::UpdateBleInEar(bool inEar)
+    {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(_blePresenceMutex);
+            changed = (_bleLastSeen.time_since_epoch().count() == 0) || (_bleInEar != inEar);
+            _bleInEar = inEar;
+            _bleLastSeen = std::chrono::steady_clock::now();
+        }
+        if (changed)
+            Logger::Info("%s: BLE in-ear presence updated: %s", GetName().c_str(), inEar ? "in-ear" : "not-worn");
+    }
+
+    bool AapDevice::IsBleInEarFresh(std::chrono::seconds maxAge) const
+    {
+        std::lock_guard<std::mutex> lock(_blePresenceMutex);
+        if (!_bleInEar || _bleLastSeen.time_since_epoch().count() == 0)
+            return false;
+        return (std::chrono::steady_clock::now() - _bleLastSeen) <= maxAge;
+    }
+
+    void AapDevice::SetAutoSwitchYieldEnabled(bool enabled)
+    {
+        _autoSwitchYieldEnabled.store(enabled);
+    }
+
+    void AapDevice::SetHeadTrackingActive(bool active)
+    {
+        if (_headTrackingActive.exchange(active) != active)
+            _onHeadTrackingActiveChangedEvent.FireEvent(active);
+    }
+
+    void AapDevice::ReleaseAudioProfileAsync()
+    {
+        try {
+            DisconnectProfileAsync(A2DP_SINK_UUID, [name = GetName()](const sdbus::Error* err) {
+                if (err)
+                    Logger::Debug("%s: DisconnectProfile(A2DP) finished: %s", name.c_str(), err->what());
+                else
+                    Logger::Info("%s: released A2DP audio profile while keeping AAP multipoint link", name.c_str());
+            });
+        } catch (const sdbus::Error& e) {
+            Logger::Debug("%s: DisconnectProfile(A2DP) threw: %s", GetName().c_str(), e.what());
+        }
+    }
+
+    bool AapDevice::TakeOverAsync(std::function<void(bool)> onComplete)
+    {
+        if (_takeoverInProgress.exchange(true))
+            return false;
+
+        std::weak_ptr<Device> weakBase = weak_from_this();
+        std::thread([weakBase, onComplete = std::move(onComplete)]() mutable {
+            auto finish = [&](bool ok) {
+                if (auto dev = std::dynamic_pointer_cast<AapDevice>(weakBase.lock()))
+                    dev->_takeoverInProgress.store(false);
+                if (onComplete)
+                    onComplete(ok);
+            };
+
+            auto self = std::dynamic_pointer_cast<AapDevice>(weakBase.lock());
+            if (!self) {
+                finish(false);
+                return;
+            }
+
+            const bool warmMultipoint = self->_client->IsStarted();
+            if (warmMultipoint) {
+                Logger::Info("%s: starting warm TiPi multipoint A2DP reclaim", self->GetName().c_str());
+            } else {
+                // Cold takeover: open L2CAP PSM 0x1001 first (no BR/EDR paging race against BlueZ),
+                // then immediately claim AAP ownership before bringing up A2DP so AirPods accept
+                // A2DP on the very first attempt without stalling.
+                Logger::Info("%s: starting fast AAP 0x1001 + ownership + A2DP takeover", self->GetName().c_str());
+                self->_hasEstablishedSession.store(false);
+                if (self->TryStartClient()) {
+                    self->SendRawData(AapAutoSwitchCapability::BuildTipiFeatureFlagsPacket());
+                    self->SendRawData(AapAutoSwitchCapability::BuildOwnsConnectionPacket(true));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                } else {
+                    Logger::Debug("%s: cold L2CAP 0x1001 connect failed, falling back to BlueZ ConnectProfile(A2DP)", self->GetName().c_str());
+                }
+            }
+
+            auto profilePromise = std::make_shared<std::promise<bool>>();
+            auto profileFuture = profilePromise->get_future();
+            auto profileDone = std::make_shared<std::atomic<bool>>(false);
+            try {
+                self->ConnectProfileAsync(A2DP_SINK_UUID, [profilePromise, profileDone](const sdbus::Error* err) {
+                    if (!profileDone->exchange(true))
+                        profilePromise->set_value(err == nullptr);
+                });
+            } catch (const sdbus::Error& e) {
+                Logger::Warn("%s: ConnectProfile(A2DP) threw: %s", self->GetName().c_str(), e.what());
+                if (!profileDone->exchange(true))
+                    profilePromise->set_value(false);
+            }
+
+            bool a2dpOk = (profileFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready) &&
+                          profileFuture.get();
+
+            if (!a2dpOk && !self->GetConnected()) {
+                Logger::Debug("%s: ConnectProfile(A2DP) failed, falling back to Device1.Connect()", self->GetName().c_str());
+                auto connectPromise = std::make_shared<std::promise<bool>>();
+                auto connectFuture = connectPromise->get_future();
+                auto connectDone = std::make_shared<std::atomic<bool>>(false);
+
+                try {
+                    self->ConnectAsync([connectPromise, connectDone](const sdbus::Error* err) {
+                        if (!connectDone->exchange(true))
+                            connectPromise->set_value(err == nullptr);
+                    });
+                } catch (const sdbus::Error& e) {
+                    Logger::Warn("%s: Device1.Connect() threw: %s", self->GetName().c_str(), e.what());
+                    if (!connectDone->exchange(true))
+                        connectPromise->set_value(false);
+                }
+
+                a2dpOk = (connectFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready) &&
+                         connectFuture.get();
+            }
+
+            // Ensure L2CAP client is up if we had to fall back to BlueZ Connect.
+            if (self->GetConnected() && !self->_client->IsStarted()) {
+                if (self->TryStartClient()) {
+                    self->SendRawData(AapAutoSwitchCapability::BuildTipiFeatureFlagsPacket());
+                    self->SendRawData(AapAutoSwitchCapability::BuildOwnsConnectionPacket(true));
+                }
+            }
+
+            // Route audio as soon as PipeWire exposes the Bluetooth card (25ms poll),
+            // preserving SpatialPods' virtual 7.1 sink if it is active.
+            auto audioClient = self->GetAudioClient();
+            const std::string cardName = audioClient->GetNameFromMac(self->GetAddress());
+            bool routed = false;
+            const auto cardDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < cardDeadline) {
+                if (audioClient->GetSinkInfoByName("spatialpods_virtual_71").has_value())
+                {
+                    Logger::Info("%s: SpatialPods virtual sink active, leaving PipeWire routing to SpatialPods", self->GetName().c_str());
+                    routed = true;
+                    break;
+                }
+                if (auto card = audioClient->GetCardInfoByName(cardName); card.has_value()) {
+                    routed = audioClient->SwitchToCard(card.value());
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+
+            Logger::Info("%s: AAP takeover finished (a2dp=%s, routed=%s)",
+                         self->GetName().c_str(),
+                         a2dpOk ? "ok" : "err",
+                         routed ? "ok" : "err");
+            finish(a2dpOk || routed);
+        }).detach();
+
+        return true;
     }
 
     AapDevice::AapDevice(std::shared_ptr<DBusDeviceInfo> deviceInfo,
@@ -182,6 +386,7 @@ namespace MagicPodsCore
         device->capabilities.push_back(std::make_unique<AapOptimizedChargeCapability>(*device));
         device->capabilities.push_back(std::make_unique<AapSleepDetectionCapability>(*device));
         device->capabilities.push_back(std::make_unique<AapPressAndHoldAirPodModeCapability>(*device));
+        device->capabilities.push_back(std::make_unique<AapAutoSwitchCapability>(*device));
 
         //setting related
         if (AapStemControlCapability::IsSupported(deviceInfo->GetProductId()))

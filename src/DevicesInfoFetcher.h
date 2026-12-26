@@ -42,6 +42,7 @@ namespace MagicPodsCore {
         bool _isBleScanStarted = false;
         void UpdateBleState();
         bool HasAapDevice() const;
+        bool HasAutoSwitchBleDevice() const;
 
         std::map<std::string, std::shared_ptr<Device>> _devicesMap{}; // address -> device
         std::shared_ptr<Device> _activeDevice{};

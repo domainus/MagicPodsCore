@@ -24,30 +24,29 @@ namespace MagicPodsCore {
     void DevicesInfoFetcher::UpdateBleState()
     {
         toml::v3::node_view<toml::v3::node> settingValue = _settingsService->GetSetting("magicpods", "animation");
-
-        if (settingValue.is_boolean()){
-            bool value = settingValue.as_boolean()->get();
-            // BLE scan keeps BlueZ discovery active and breaks auto-reconnect of other BLE devices,
-            // so we start it only when there is a device that uses it
-            if (value && HasAapDevice()){
-                if (!_isBleScanStarted){
-                    _bleService->StartListening();
-                    _bleService->StartScan(true);
-                    _isBleScanStarted = true;
-                    Logger::Debug("Ble service started");
-                }
-            }
-            else
-            {
-                if (_isBleScanStarted){
-                    _bleService->StopScan();
-                    _isBleScanStarted = false;
-                    Logger::Debug("Ble service stopped");
-                }
-            }
-        }
-        else{
+        bool animationEnabled = false;
+        if (settingValue.is_boolean()) {
+            animationEnabled = settingValue.as_boolean()->get();
+        } else {
             Logger::Error("Failed to read animation setting");
+        }
+
+        // BLE scan keeps BlueZ discovery active and breaks auto-reconnect of other BLE devices,
+        // so we start it only when a device needs popup animations or in-ear BLE auto-switch.
+        const bool needsBleScan = (animationEnabled && HasAapDevice()) || HasAutoSwitchBleDevice();
+        if (needsBleScan) {
+            if (!_isBleScanStarted) {
+                _bleService->StartListening();
+                _bleService->StartScan(true);
+                _isBleScanStarted = true;
+                Logger::Debug("Ble service started");
+            }
+        } else {
+            if (_isBleScanStarted) {
+                _bleService->StopScan();
+                _isBleScanStarted = false;
+                Logger::Debug("Ble service stopped");
+            }
         }
     }
 
@@ -60,13 +59,30 @@ namespace MagicPodsCore {
         return false;
     }
 
+    bool DevicesInfoFetcher::HasAutoSwitchBleDevice() const
+    {
+        for (const auto& [address, device] : _devicesMap) {
+            if (std::dynamic_pointer_cast<AapDevice>(device) == nullptr)
+                continue;
+            const bool enabled = device->LoadSettingBool("auto_switch").value_or(false);
+            const bool requireInEar = device->LoadSettingBool("auto_switch_require_in_ear").value_or(false);
+            if (enabled && requireInEar)
+                return true;
+        }
+        return false;
+    }
+
     DevicesInfoFetcher::DevicesInfoFetcher(const std::shared_ptr<SettingsService> &settingsService): _settingsService{settingsService} {
         _audioClient = std::make_shared<PulseAudioClient>();
         _mediaController = std::make_shared<MediaController>();
         _bleService = std::make_shared<DBusBasedBleAdvertisingService>(_dbusService);
         _onSettingsChangeId = _settingsService->GetOnSettingUpdateEvent().Subscribe([this](size_t id, const UpdatedSettingNotification& notification){
-        if (notification.GetContainerName() == "magicpods" && notification.GetSettingName() == "animation")
+            if ((notification.GetContainerName() == "magicpods" && notification.GetSettingName() == "animation") ||
+                notification.GetSettingName() == "auto_switch" ||
+                notification.GetSettingName() == "auto_switch_require_in_ear")
+            {
                 UpdateBleState();
+            }
         });
 
         ClearAndFillDevicesMap();

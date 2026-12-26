@@ -16,6 +16,16 @@ namespace MagicPodsCore {
             _address = deviceInterface.at("Address").get<std::string>();
         }
 
+        if (deviceInterface.contains("Adapter")) {
+            try {
+                const auto adapterPath = deviceInterface.at("Adapter").get<sdbus::ObjectPath>();
+                auto adapterProxy = sdbus::createProxy("org.bluez", adapterPath);
+                _adapterAddress = adapterProxy->getProperty("Address").onInterface("org.bluez.Adapter1").get<std::string>();
+            } catch (const sdbus::Error& e) {
+                Logger::Debug("DBusDeviceInfo: failed to query Adapter1.Address: %s", e.what());
+            }
+        }
+
         if (deviceInterface.contains("Modalias")) {
             const auto vidPid = ParseVidPid(deviceInterface.at("Modalias").get<std::string>());
             _vendorId = vidPid[0];
@@ -138,6 +148,22 @@ namespace MagicPodsCore {
 
     void DBusDeviceInfo::ConnectAsync(std::function<void(const sdbus::Error*)>&& callback) {
         _deviceProxy->callMethodAsync("Connect").withTimeout(std::chrono::seconds(10)).onInterface("org.bluez.Device1").uponReplyInvoke(callback);
+    }
+
+    void DBusDeviceInfo::ConnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback) {
+        _deviceProxy->callMethodAsync("ConnectProfile")
+            .withTimeout(std::chrono::seconds(10))
+            .onInterface("org.bluez.Device1")
+            .withArguments(uuid)
+            .uponReplyInvoke(callback);
+    }
+
+    void DBusDeviceInfo::DisconnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback) {
+        _deviceProxy->callMethodAsync("DisconnectProfile")
+            .withTimeout(std::chrono::seconds(10))
+            .onInterface("org.bluez.Device1")
+            .withArguments(uuid)
+            .uponReplyInvoke(callback);
     }
 
     void DBusDeviceInfo::Disconnect() {

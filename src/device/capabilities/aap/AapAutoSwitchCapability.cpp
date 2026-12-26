@@ -1,0 +1,909 @@
+// MagicPodsCore: https://github.com/steam3d/MagicPodsCore
+// Copyright: 2020-2026 Aleksandr Maslov <https://magicpods.app> & Andrei Litvintsev <a.a.litvintsev@gmail.com>
+// License: GPL-3.0
+
+#include "AapAutoSwitchCapability.h"
+#include "Logger.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+#include <thread>
+
+namespace MagicPodsCore
+{
+    namespace
+    {
+        constexpr unsigned char OPCODE_CONTROL_COMMAND = 0x09;
+        constexpr unsigned char OPCODE_AUDIO_SOURCE = 0x0E;
+        constexpr unsigned char OPCODE_SMART_ROUTING = 0x10;
+        constexpr unsigned char OPCODE_SMART_ROUTING_RESP = 0x11;
+        constexpr unsigned char OPCODE_CONNECTED_DEVICES = 0x2E;
+        constexpr unsigned char OPCODE_SET_FEATURE_FLAGS = 0x4D;
+        constexpr unsigned char CTRL_OWNS_CONNECTION = 0x06;
+
+        std::string ToUpperMac(std::string mac)
+        {
+            std::transform(mac.begin(), mac.end(), mac.begin(), [](unsigned char c) {
+                return static_cast<char>(std::toupper(c));
+            });
+            return mac;
+        }
+
+        bool ParseMacBytes(const std::string& mac, std::array<unsigned char, 6>& out, bool reverse)
+        {
+            if (mac.size() != 17)
+                return false;
+            unsigned int b[6]{};
+            if (std::sscanf(mac.c_str(), "%2x:%2x:%2x:%2x:%2x:%2x",
+                            &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6)
+                return false;
+            for (int i = 0; i < 6; ++i)
+            {
+                if (i < 5 && mac[static_cast<size_t>(i * 3 + 2)] != ':')
+                    return false;
+                out[static_cast<size_t>(reverse ? (5 - i) : i)] = static_cast<unsigned char>(b[i]);
+            }
+            return true;
+        }
+
+        std::string FormatMacBytes(const unsigned char* bytes, bool reverse)
+        {
+            char buf[18]{};
+            if (reverse)
+            {
+                std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                              bytes[5], bytes[4], bytes[3], bytes[2], bytes[1], bytes[0]);
+            }
+            else
+            {
+                std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                              bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]);
+            }
+            return std::string{buf};
+        }
+
+        void AppendOpackString(std::vector<unsigned char>& out, std::string_view s)
+        {
+            out.push_back(static_cast<unsigned char>(0x40u + s.size()));
+            out.insert(out.end(), s.begin(), s.end());
+        }
+
+        std::vector<unsigned char> WrapSmartRoutingPacket(
+            const std::string& targetMac,
+            const std::vector<unsigned char>& payload)
+        {
+            std::array<unsigned char, 6> revMac{};
+            if (!ParseMacBytes(targetMac, revMac, true))
+                return {};
+
+            std::vector<unsigned char> pkt;
+            pkt.reserve(14 + payload.size());
+            pkt.insert(pkt.end(), {0x04, 0x00, 0x04, 0x00, OPCODE_SMART_ROUTING, 0x00});
+            pkt.insert(pkt.end(), revMac.begin(), revMac.end());
+            const uint16_t len = static_cast<uint16_t>(payload.size());
+            pkt.push_back(static_cast<unsigned char>(len & 0xFFu));
+            pkt.push_back(static_cast<unsigned char>((len >> 8) & 0xFFu));
+            pkt.insert(pkt.end(), payload.begin(), payload.end());
+            return pkt;
+        }
+
+        bool HasAapHeader(const std::vector<unsigned char>& data)
+        {
+            return data.size() >= 6 &&
+                   data[0] == 0x04 && data[1] == 0x00 &&
+                   data[2] == 0x04 && data[3] == 0x00 &&
+                   data[5] == 0x00;
+        }
+    }
+
+    void AapAutoSwitchStateMachine::OnStreamStarted(uint32_t streamIndex, Clock::time_point now)
+    {
+        _pendingStreamIndex = streamIndex;
+        _hasPendingStream = true;
+        _pendingStartedAt = now;
+    }
+
+    void AapAutoSwitchStateMachine::OnExternalTakeover(Clock::time_point now)
+    {
+        const auto until = now + EXTERNAL_TAKEOVER_COOLDOWN;
+        if (!_hasCooldown || until > _cooldownUntil)
+        {
+            _cooldownUntil = until;
+            _hasCooldown = true;
+        }
+        _externalTakeoverAt = now;
+        _hasExternalTakeover = true;
+        _hasPendingStream = false;
+        _takeoverInFlight = false;
+    }
+
+    void AapAutoSwitchStateMachine::OnTakeoverStarted()
+    {
+        _takeoverInFlight = true;
+        _hasPendingStream = false;
+    }
+
+    void AapAutoSwitchStateMachine::OnTakeoverAttemptFinished(bool succeeded, Clock::time_point now)
+    {
+        _takeoverInFlight = false;
+        if (!succeeded)
+        {
+            const auto until = now + FAILED_TAKEOVER_BACKOFF;
+            if (!_hasCooldown || until > _cooldownUntil)
+            {
+                _cooldownUntil = until;
+                _hasCooldown = true;
+            }
+            _hasPendingStream = false;
+        }
+    }
+
+    void AapAutoSwitchStateMachine::OnConnected()
+    {
+        _takeoverInFlight = false;
+        _hasPendingStream = false;
+    }
+
+    bool AapAutoSwitchStateMachine::ShouldTriggerTakeover(
+        const AapAutoSwitchSettings& settings,
+        bool alreadyActiveOnThisHost,
+        bool streamStillActive,
+        bool bleInEarFresh,
+        Clock::time_point now) const
+    {
+        if (!settings.enabled || alreadyActiveOnThisHost || _takeoverInFlight)
+            return false;
+
+        if (!_hasPendingStream || !streamStillActive)
+            return false;
+
+        if (now - _pendingStartedAt < PLAYBACK_DEBOUNCE)
+            return false;
+
+        if (_hasExternalTakeover && _pendingStartedAt < _externalTakeoverAt)
+            return false;
+
+        if (_hasCooldown && now < _cooldownUntil)
+            return false;
+
+        if (settings.requireInEarBle && !bleInEarFresh)
+            return false;
+
+        return true;
+    }
+
+    std::vector<unsigned char> AapAutoSwitchCapability::BuildOwnsConnectionPacket(bool owns)
+    {
+        return {
+            0x04, 0x00, 0x04, 0x00, OPCODE_CONTROL_COMMAND, 0x00,
+            CTRL_OWNS_CONNECTION, static_cast<unsigned char>(owns ? 0x01 : 0x00),
+            0x00, 0x00, 0x00
+        };
+    }
+
+    std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiFeatureFlagsPacket()
+    {
+        // Superset of MagicPodsCore AapInitExt (0x0E) and LibrePods TiPi Smart Routing flags (0xD7).
+        return {
+            0x04, 0x00, 0x04, 0x00, OPCODE_SET_FEATURE_FLAGS, 0x00,
+            0xDF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+    }
+
+    std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiNewDevicePacket(
+        const std::string& selfMac, const std::string& targetMac)
+    {
+        std::array<unsigned char, 6> check{};
+        if (!ParseMacBytes(selfMac, check, false))
+            return {};
+        const std::string upperSelf = ToUpperMac(selfMac);
+
+        std::vector<unsigned char> payload{0x01, 0xE5};
+        AppendOpackString(payload, "playingApp");
+        AppendOpackString(payload, "NA");
+        AppendOpackString(payload, "hostStreamingState");
+        AppendOpackString(payload, "NO");
+        AppendOpackString(payload, "btAddress");
+        AppendOpackString(payload, upperSelf);
+        AppendOpackString(payload, "btName");
+        AppendOpackString(payload, "LinuxPC");
+        AppendOpackString(payload, "otherDeviceAudioCategory");
+        payload.push_back(0x30);
+        payload.push_back(0x64);
+        return WrapSmartRoutingPacket(targetMac, payload);
+    }
+
+    std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiAddDevicePacket(
+        const std::string& selfMac, const std::string& targetMac)
+    {
+        std::array<unsigned char, 6> check{};
+        if (!ParseMacBytes(selfMac, check, false))
+            return {};
+        const std::string upperSelf = ToUpperMac(selfMac);
+
+        std::vector<unsigned char> payload{0x01, 0xE5};
+        AppendOpackString(payload, "idleTime");
+        payload.push_back(0x08);
+        AppendOpackString(payload, "newTipi");
+        payload.push_back(0x01);
+        AppendOpackString(payload, "btAddress");
+        AppendOpackString(payload, upperSelf);
+        AppendOpackString(payload, "btName");
+        AppendOpackString(payload, "LinuxPC");
+        AppendOpackString(payload, "nearbyAudioScore");
+        payload.push_back(0x0E);
+        return WrapSmartRoutingPacket(targetMac, payload);
+    }
+
+    std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiMediaInfoPacket(
+        const std::string& selfMac, const std::string& targetMac, bool streaming)
+    {
+        std::array<unsigned char, 6> check{};
+        if (!ParseMacBytes(selfMac, check, false))
+            return {};
+        const std::string upperSelf = ToUpperMac(selfMac);
+
+        std::vector<unsigned char> payload{0x01, 0xE5};
+        AppendOpackString(payload, "playingApp");
+        AppendOpackString(payload, streaming ? "com.google.ios.youtube" : "NA");
+        AppendOpackString(payload, "hostStreamingState");
+        AppendOpackString(payload, streaming ? "YES" : "NO");
+        AppendOpackString(payload, "btAddress");
+        AppendOpackString(payload, upperSelf);
+        AppendOpackString(payload, "btName");
+        AppendOpackString(payload, "LinuxPC");
+        AppendOpackString(payload, "otherDeviceAudioCategory");
+        if (streaming)
+        {
+            payload.push_back(0x31);
+            payload.push_back(0x2D);
+            payload.push_back(0x01);
+        }
+        else
+        {
+            payload.push_back(0x30);
+            payload.push_back(0x64);
+        }
+        return WrapSmartRoutingPacket(targetMac, payload);
+    }
+
+    std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiHijackPacket(const std::string& targetMac)
+    {
+        std::vector<unsigned char> payload{0x01, 0xE5};
+        AppendOpackString(payload, "localscore");
+        payload.push_back(0x30);
+        payload.push_back(0x64);
+        AppendOpackString(payload, "reason");
+        AppendOpackString(payload, "Hijackv2");
+        AppendOpackString(payload, "audioRoutingScore");
+        payload.push_back(0x31);
+        payload.push_back(0x2D);
+        payload.push_back(0x01);
+        AppendOpackString(payload, "audioRoutingSetOwnershipToFalse");
+        payload.push_back(0x01);
+        AppendOpackString(payload, "remotescore");
+        payload.push_back(0xA5);
+        return WrapSmartRoutingPacket(targetMac, payload);
+    }
+
+    std::vector<std::string> AapAutoSwitchCapability::ParseConnectedDevicesPacket(const std::vector<unsigned char>& data)
+    {
+        if (!HasAapHeader(data) || data[4] != OPCODE_CONNECTED_DEVICES || data.size() < 9)
+            return {};
+
+        const size_t count = static_cast<size_t>(data[8]);
+        std::vector<std::string> macs;
+        size_t offset = 9;
+        for (size_t i = 0; i < count && offset + 8 <= data.size(); ++i, offset += 8)
+        {
+            macs.push_back(FormatMacBytes(data.data() + offset, false));
+        }
+        return macs;
+    }
+
+    std::optional<std::pair<std::string, uint8_t>> AapAutoSwitchCapability::ParseAudioSourcePacket(
+        const std::vector<unsigned char>& data)
+    {
+        if (!HasAapHeader(data) || data[4] != OPCODE_AUDIO_SOURCE || data.size() < 13)
+            return std::nullopt;
+        return std::make_pair(FormatMacBytes(data.data() + 6, true), static_cast<uint8_t>(data[12]));
+    }
+
+    bool AapAutoSwitchCapability::IsSmartRoutingOwnershipRelease(const std::vector<unsigned char>& data)
+    {
+        if (!HasAapHeader(data) || data[4] != OPCODE_SMART_ROUTING_RESP || data.size() <= 14)
+            return false;
+        const std::string_view text(reinterpret_cast<const char*>(data.data() + 12), data.size() - 12);
+        return text.find("SetOwnershipToFalse") != std::string_view::npos;
+    }
+
+    std::optional<bool> AapAutoSwitchCapability::ParseOwnsConnectionControl(const std::vector<unsigned char>& data)
+    {
+        if (!HasAapHeader(data) || data[4] != OPCODE_CONTROL_COMMAND || data.size() < 8)
+            return std::nullopt;
+        if (data[6] != CTRL_OWNS_CONNECTION)
+            return std::nullopt;
+        return data[7] == 0x01;
+    }
+
+    AapAutoSwitchSettings AapAutoSwitchCapability::LoadSettings() const
+    {
+        AapAutoSwitchSettings settings{};
+        settings.enabled = device.LoadSettingBool("auto_switch").value_or(false);
+        settings.requireInEarBle = device.LoadSettingBool("auto_switch_require_in_ear").value_or(false);
+        settings.pauseOnExternalTakeover = device.LoadSettingBool("auto_switch_pause_on_takeover").value_or(true);
+        const int64_t idleSecs = device.LoadSettingInt("auto_switch_release_on_idle").value_or(0);
+        settings.releaseOnIdleSeconds = static_cast<int>(std::clamp<int64_t>(idleSecs, 0, 3600));
+        return settings;
+    }
+
+    void AapAutoSwitchCapability::SaveSettings(const AapAutoSwitchSettings& settings)
+    {
+        device.SaveSettingBool("auto_switch", settings.enabled);
+        device.SaveSettingBool("auto_switch_require_in_ear", settings.requireInEarBle);
+        device.SaveSettingBool("auto_switch_pause_on_takeover", settings.pauseOnExternalTakeover);
+        device.SaveSettingInt("auto_switch_release_on_idle", settings.releaseOnIdleSeconds);
+        device.SetAutoSwitchYieldEnabled(settings.enabled);
+    }
+
+    nlohmann::json AapAutoSwitchCapability::CreateJsonBody()
+    {
+        const auto settings = LoadSettings();
+        auto bodyJson = nlohmann::json::object();
+        bodyJson["selected"] = nlohmann::json::object();
+        bodyJson["selected"]["enabled"] = settings.enabled;
+        bodyJson["selected"]["requireInEarBle"] = settings.requireInEarBle;
+        bodyJson["selected"]["pauseOnExternalTakeover"] = settings.pauseOnExternalTakeover;
+        bodyJson["selected"]["releaseOnIdleSeconds"] = settings.releaseOnIdleSeconds;
+        return bodyJson;
+    }
+
+    void AapAutoSwitchCapability::ScheduleTipiFeatureFlags()
+    {
+        if (!LoadSettings().enabled || !device.GetConnected())
+            return;
+
+        const uint64_t gen = ++_tipiInitGeneration;
+        std::weak_ptr<Device> weakDevice = device.weak_from_this();
+        std::thread([this, weakDevice, gen]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            auto locked = weakDevice.lock();
+            if (!locked)
+                return;
+            if (_tipiInitGeneration.load() != gen || !device.GetConnected() || !LoadSettings().enabled)
+                return;
+            device.SendRawData(BuildTipiFeatureFlagsPacket());
+        }).detach();
+    }
+
+    void AapAutoSwitchCapability::NotifyPeersStreamingState(bool streaming)
+    {
+        if (!LoadSettings().enabled || !device.GetConnected())
+            return;
+        const std::string selfMac = ToUpperMac(device.GetAdapterAddress());
+        if (selfMac.size() != 17)
+            return;
+
+        std::vector<std::string> peers;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            peers.assign(_connectedPeers.begin(), _connectedPeers.end());
+        }
+        for (const auto& peer : peers)
+        {
+            Logger::Info("%s: sending TiPi hostStreamingState=%s to peer %s",
+                         device.GetName().c_str(), streaming ? "YES" : "NO", peer.c_str());
+            auto pkt = BuildTipiMediaInfoPacket(selfMac, peer, streaming);
+            if (!pkt.empty())
+                device.SendRawData(pkt);
+            if (!streaming)
+            {
+                // Reset our nearbyAudioScore back to idle (6) so Apple peers know they can
+                // auto-switch back immediately when playback starts on iPhone/Mac.
+                auto idleScore = BuildTipiAddDevicePacket(selfMac, peer);
+                if (!idleScore.empty())
+                    device.SendRawData(idleScore);
+            }
+        }
+    }
+
+    void AapAutoSwitchCapability::SendTipiHijackToPeers()
+    {
+        std::vector<std::string> peers;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            peers.assign(_connectedPeers.begin(), _connectedPeers.end());
+        }
+        for (const auto& peer : peers)
+        {
+            Logger::Info("%s: sending Apple TiPi Hijackv2 to peer %s", device.GetName().c_str(), peer.c_str());
+            auto pkt = BuildTipiHijackPacket(peer);
+            if (!pkt.empty())
+                device.SendRawData(pkt);
+        }
+    }
+
+    void AapAutoSwitchCapability::HandleRemoteOwnershipYield(const char* reason)
+    {
+        const auto settings = LoadSettings();
+        if (!settings.enabled)
+            return;
+
+        const bool previouslyOwned = _ownsConnection.exchange(false);
+        CancelIdleRelease();
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _stateMachine.OnExternalTakeover(AapAutoSwitchStateMachine::Clock::now());
+            ++_debounceGeneration;
+        }
+
+        Logger::Info("%s: yielding audio to Apple peer (%s), keeping multipoint ACL + A2DP idle",
+                     device.GetName().c_str(), reason);
+        device.SendRawData(BuildOwnsConnectionPacket(false));
+        if (auto audioClient = device.GetAudioClient())
+        {
+            if (!audioClient->GetSinkInfoByName("spatialpods_virtual_71").has_value())
+            {
+                const std::string cardName = audioClient->GetNameFromMac(device.GetAddress());
+                if (auto card = audioClient->GetCardInfoByName(cardName); card.has_value())
+                    audioClient->SwitchCardToSpeakers(card.value());
+            }
+        }
+
+        if (previouslyOwned && settings.pauseOnExternalTakeover)
+        {
+            Logger::Info("%s: pausing local media after Apple peer takeover", device.GetName().c_str());
+            device.PauseMedia();
+        }
+    }
+
+    void AapAutoSwitchCapability::OnReceivedData(const std::vector<unsigned char>& data)
+    {
+        if (!HasAapHeader(data) || !LoadSettings().enabled)
+            return;
+
+        const unsigned char opcode = data[4];
+        const std::string selfMac = ToUpperMac(device.GetAdapterAddress());
+
+        if (opcode == OPCODE_CONNECTED_DEVICES)
+        {
+            const auto macs = ParseConnectedDevicesPacket(data);
+            std::vector<std::string> newlyAdded;
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                std::set<std::string> nextPeers;
+                for (const auto& mac : macs)
+                {
+                    if (!selfMac.empty() && mac == selfMac)
+                        continue;
+                    nextPeers.insert(mac);
+                    if (_connectedPeers.find(mac) == _connectedPeers.end())
+                        newlyAdded.push_back(mac);
+                }
+                _connectedPeers = std::move(nextPeers);
+            }
+            for (const auto& peer : newlyAdded)
+            {
+                Logger::Info("%s: Apple TiPi multipoint peer connected: %s", device.GetName().c_str(), peer.c_str());
+                if (selfMac.size() == 17)
+                {
+                    auto newDev = BuildTipiNewDevicePacket(selfMac, peer);
+                    auto addTipi = BuildTipiAddDevicePacket(selfMac, peer);
+                    if (!newDev.empty())
+                        device.SendRawData(newDev);
+                    if (!addTipi.empty())
+                        device.SendRawData(addTipi);
+                }
+                if (device.GetAudioClient() && device.GetAudioClient()->HasActivePlayback())
+                {
+                    auto hijack = BuildTipiHijackPacket(peer);
+                    if (!hijack.empty())
+                        device.SendRawData(hijack);
+                }
+            }
+            return;
+        }
+
+        if (opcode == OPCODE_AUDIO_SOURCE)
+        {
+            auto parsed = ParseAudioSourcePacket(data);
+            if (!parsed.has_value())
+                return;
+            const auto& [mac, type] = parsed.value();
+            if (type != 0 && !selfMac.empty() && mac != selfMac)
+            {
+                Logger::Info("%s: Apple peer %s became active audio source (type=%u)",
+                             device.GetName().c_str(), mac.c_str(), static_cast<unsigned>(type));
+                HandleRemoteOwnershipYield("TiPi AudioSource");
+            }
+            return;
+        }
+
+        if (opcode == OPCODE_SMART_ROUTING_RESP)
+        {
+            std::string printable;
+            if (data.size() > 14)
+            {
+                for (size_t i = 14; i < data.size(); ++i)
+                {
+                    const unsigned char c = data[i];
+                    if (c >= 0x20 && c <= 0x7E)
+                        printable.push_back(static_cast<char>(c));
+                    else if (!printable.empty() && printable.back() != ' ')
+                        printable.push_back(' ');
+                }
+            }
+            Logger::Info("%s: TiPi SmartRoutingResp: %s", device.GetName().c_str(), printable.c_str());
+
+            if (IsSmartRoutingOwnershipRelease(data))
+            {
+                HandleRemoteOwnershipYield("TiPi SetOwnershipToFalse");
+            }
+            else if (printable.find("YES") != std::string::npos &&
+                     (!device.GetAudioClient() || !device.GetAudioClient()->HasActivePlayback()))
+            {
+                HandleRemoteOwnershipYield("TiPi peer streaming while local idle");
+            }
+            return;
+        }
+
+        if (opcode == OPCODE_CONTROL_COMMAND)
+        {
+            if (auto owns = ParseOwnsConnectionControl(data); owns.has_value())
+            {
+                if (*owns)
+                {
+                    _ownsConnection.store(true);
+                }
+                else
+                {
+                    HandleRemoteOwnershipYield("AAP OwnsConnection=false");
+                }
+            }
+        }
+    }
+
+    void AapAutoSwitchCapability::CancelIdleRelease()
+    {
+        ++_idleGeneration;
+    }
+
+    void AapAutoSwitchCapability::ScheduleIdleReleaseIfNeeded()
+    {
+        const auto settings = LoadSettings();
+        if (!settings.enabled || settings.releaseOnIdleSeconds <= 0)
+            return;
+        if (!device.GetConnected() || device.IsHeadTrackingActive())
+            return;
+
+        auto audioClient = device.GetAudioClient();
+        if (audioClient && audioClient->HasActivePlayback())
+            return;
+
+        const uint64_t gen = ++_idleGeneration;
+        const int delaySec = settings.releaseOnIdleSeconds;
+        std::weak_ptr<Device> weakDevice = device.weak_from_this();
+
+        std::thread([this, weakDevice, gen, delaySec]() {
+            std::this_thread::sleep_for(std::chrono::seconds(delaySec));
+            auto locked = weakDevice.lock();
+            if (!locked)
+                return;
+            if (_idleGeneration.load() != gen)
+                return;
+
+            const auto currentSettings = LoadSettings();
+            if (!currentSettings.enabled || currentSettings.releaseOnIdleSeconds <= 0)
+                return;
+            if (!device.GetConnected())
+                return;
+            if (device.IsHeadTrackingActive())
+            {
+                Logger::Debug("%s: skipping idle release while SpatialPods head tracking is active", device.GetName().c_str());
+                return;
+            }
+
+            auto client = device.GetAudioClient();
+            if (client)
+            {
+                if (client->HasActivePlayback())
+                    return;
+                if (client->GetSinkInfoByName("spatialpods_virtual_71").has_value())
+                {
+                    Logger::Debug("%s: skipping idle release while SpatialPods virtual sink is active", device.GetName().c_str());
+                    return;
+                }
+                const std::string cardName = client->GetNameFromMac(device.GetAddress());
+                if (client->HasActiveCaptureForCard(cardName))
+                {
+                    Logger::Debug("%s: skipping idle release while AirPods mic is in use", device.GetName().c_str());
+                    return;
+                }
+            }
+
+            Logger::Info("%s: idle for %ds, releasing AirPods to ecosystem", device.GetName().c_str(), delaySec);
+            try {
+                device.DisconnectAsync([](const sdbus::Error*) {});
+            } catch (const sdbus::Error& e) {
+                Logger::Warn("%s: idle release DisconnectAsync failed: %s", device.GetName().c_str(), e.what());
+            }
+        }).detach();
+    }
+
+    void AapAutoSwitchCapability::ScheduleEvaluationAfterDebounce(uint64_t generation, uint32_t streamIndex)
+    {
+        std::weak_ptr<Device> weakDevice = device.weak_from_this();
+        std::thread([this, weakDevice, generation, streamIndex]() {
+            std::this_thread::sleep_for(AapAutoSwitchStateMachine::PLAYBACK_DEBOUNCE);
+            auto locked = weakDevice.lock();
+            if (!locked)
+                return;
+            if (_debounceGeneration.load() != generation)
+                return;
+            EvaluateTakeover(streamIndex);
+        }).detach();
+    }
+
+    void AapAutoSwitchCapability::EvaluateTakeover(uint32_t streamIndex)
+    {
+        const auto settings = LoadSettings();
+        if (!settings.enabled)
+            return;
+
+        auto audioClient = device.GetAudioClient();
+        const bool isConnected = device.GetConnected();
+        bool alreadyActiveOnThisHost = false;
+        if (isConnected && _ownsConnection.load() && audioClient)
+        {
+            const std::string cardName = audioClient->GetNameFromMac(device.GetAddress());
+            if (auto card = audioClient->GetCardInfoByName(cardName); card.has_value())
+            {
+                auto defaultSink = audioClient->GetDefaultSinkName();
+                if (defaultSink.has_value())
+                {
+                    if (*defaultSink == "spatialpods_virtual_71")
+                    {
+                        alreadyActiveOnThisHost = true;
+                    }
+                    else if (auto sink = audioClient->GetSinkInfoByName(*defaultSink);
+                             sink.has_value() && sink->IsOnCard(*card))
+                    {
+                        alreadyActiveOnThisHost = true;
+                    }
+                }
+            }
+        }
+        if (alreadyActiveOnThisHost)
+            return;
+
+        const bool streamStillActive = audioClient && audioClient->IsTriggerStreamActive(streamIndex);
+        const bool bleInEarFresh = device.IsBleInEarFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
+        const auto now = AapAutoSwitchStateMachine::Clock::now();
+
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            if (!_stateMachine.ShouldTriggerTakeover(settings, alreadyActiveOnThisHost, streamStillActive, bleInEarFresh, now))
+            {
+                Logger::Info(
+                    "%s: autoSwitch skipped stream %u (active=%s, bleInEarFresh=%s, requireInEarBle=%s)",
+                    device.GetName().c_str(),
+                    streamIndex,
+                    streamStillActive ? "true" : "false",
+                    bleInEarFresh ? "true" : "false",
+                    settings.requireInEarBle ? "true" : "false");
+                return;
+            }
+            _stateMachine.OnTakeoverStarted();
+        }
+
+        if (isConnected)
+        {
+            Logger::Info("%s: playback stream %u active, reclaiming audio via Apple TiPi Smart Routing",
+                         device.GetName().c_str(), streamIndex);
+            _ownsConnection.store(true);
+            device.SendRawData(BuildOwnsConnectionPacket(true));
+            NotifyPeersStreamingState(true);
+            SendTipiHijackToPeers();
+        }
+        else
+        {
+            Logger::Info("%s: playback stream %u active, pulling AirPods via AAP takeover",
+                         device.GetName().c_str(), streamIndex);
+        }
+
+        std::weak_ptr<Device> weakDevice = device.weak_from_this();
+        const bool started = device.TakeOverAsync([this, weakDevice](bool succeeded) {
+            auto locked = weakDevice.lock();
+            if (!locked)
+                return;
+            std::lock_guard<std::mutex> lock(_mutex);
+            _stateMachine.OnTakeoverAttemptFinished(succeeded, AapAutoSwitchStateMachine::Clock::now());
+        });
+
+        if (!started)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _stateMachine.OnTakeoverAttemptFinished(false, AapAutoSwitchStateMachine::Clock::now());
+        }
+    }
+
+    AapAutoSwitchCapability::AapAutoSwitchCapability(AapDevice& device)
+        : AapCapability("autoSwitch", false, device)
+    {
+        isAvailable = true;
+        const auto initialSettings = LoadSettings();
+        this->device.SetAutoSwitchYieldEnabled(initialSettings.enabled);
+
+        if (auto audioClient = this->device.GetAudioClient())
+        {
+            _streamStartedEventId = audioClient->GetPlaybackStreamStartedEvent().Subscribe(
+                [this](size_t, uint32_t streamIndex)
+                {
+                    CancelIdleRelease();
+                    uint64_t gen = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(_mutex);
+                        _stateMachine.OnStreamStarted(streamIndex, AapAutoSwitchStateMachine::Clock::now());
+                        gen = ++_debounceGeneration;
+                    }
+                    ScheduleEvaluationAfterDebounce(gen, streamIndex);
+                });
+
+            _playbackActiveEventId = audioClient->GetPlaybackActiveChangedEvent().Subscribe(
+                [this](size_t, bool active)
+                {
+                    NotifyPeersStreamingState(active);
+                    if (active)
+                        CancelIdleRelease();
+                    else
+                        ScheduleIdleReleaseIfNeeded();
+                });
+        }
+
+        _externalTakeoverEventId = this->device.GetExternalTakeoverEvent().Subscribe(
+            [this](size_t, bool)
+            {
+                _ownsConnection.store(false);
+                CancelIdleRelease();
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    _stateMachine.OnExternalTakeover(AapAutoSwitchStateMachine::Clock::now());
+                    ++_debounceGeneration;
+                }
+
+                const auto settings = LoadSettings();
+                if (settings.enabled && settings.pauseOnExternalTakeover)
+                {
+                    Logger::Info("%s: pausing local media after external Apple takeover", this->device.GetName().c_str());
+                    this->device.PauseMedia();
+                }
+            });
+
+        _connectedEventId = this->device.GetConnectedPropertyChangedEvent().Subscribe(
+            [this](size_t, bool connected)
+            {
+                if (connected)
+                {
+                    _ownsConnection.store(true);
+                    {
+                        std::lock_guard<std::mutex> lock(_mutex);
+                        _stateMachine.OnConnected();
+                    }
+                    ScheduleTipiFeatureFlags();
+                    ScheduleIdleReleaseIfNeeded();
+                }
+                else
+                {
+                    ++_tipiInitGeneration;
+                    {
+                        std::lock_guard<std::mutex> lock(_mutex);
+                        _connectedPeers.clear();
+                    }
+                    CancelIdleRelease();
+                }
+            });
+
+        _headTrackingEventId = this->device.GetHeadTrackingActiveChangedEvent().Subscribe(
+            [this](size_t, bool active)
+            {
+                if (active)
+                    CancelIdleRelease();
+                else
+                    ScheduleIdleReleaseIfNeeded();
+            });
+    }
+
+    AapAutoSwitchCapability::~AapAutoSwitchCapability()
+    {
+        ++_tipiInitGeneration;
+        if (auto audioClient = device.GetAudioClient())
+        {
+            if (_streamStartedEventId != 0)
+                audioClient->GetPlaybackStreamStartedEvent().Unsubscribe(_streamStartedEventId);
+            if (_playbackActiveEventId != 0)
+                audioClient->GetPlaybackActiveChangedEvent().Unsubscribe(_playbackActiveEventId);
+        }
+    }
+
+    void AapAutoSwitchCapability::SetFromJson(const nlohmann::json& json)
+    {
+        if (!json.contains(name))
+            return;
+
+        const auto& capability = json.at(name);
+        if (!capability.contains("selected") || !capability["selected"].is_object())
+        {
+            Logger::Error("Error: AapAutoSwitchCapability::SetFromJson got no selected object");
+            return;
+        }
+
+        const auto& selected = capability.at("selected");
+        AapAutoSwitchSettings settings = LoadSettings();
+
+        if (selected.contains("enabled"))
+        {
+            if (!selected["enabled"].is_boolean())
+            {
+                Logger::Error("Error: AapAutoSwitchCapability::SetFromJson enabled must be bool");
+                return;
+            }
+            settings.enabled = selected["enabled"].get<bool>();
+        }
+
+        if (selected.contains("requireInEarBle"))
+        {
+            if (!selected["requireInEarBle"].is_boolean())
+            {
+                Logger::Error("Error: AapAutoSwitchCapability::SetFromJson requireInEarBle must be bool");
+                return;
+            }
+            settings.requireInEarBle = selected["requireInEarBle"].get<bool>();
+        }
+
+        if (selected.contains("pauseOnExternalTakeover"))
+        {
+            if (!selected["pauseOnExternalTakeover"].is_boolean())
+            {
+                Logger::Error("Error: AapAutoSwitchCapability::SetFromJson pauseOnExternalTakeover must be bool");
+                return;
+            }
+            settings.pauseOnExternalTakeover = selected["pauseOnExternalTakeover"].get<bool>();
+        }
+
+        if (selected.contains("releaseOnIdleSeconds"))
+        {
+            if (!selected["releaseOnIdleSeconds"].is_number_integer())
+            {
+                Logger::Error("Error: AapAutoSwitchCapability::SetFromJson releaseOnIdleSeconds must be int");
+                return;
+            }
+            const int64_t val = selected["releaseOnIdleSeconds"].get<int64_t>();
+            if (val < 0 || val > 3600)
+            {
+                Logger::Error("Error: AapAutoSwitchCapability::SetFromJson releaseOnIdleSeconds out of range");
+                return;
+            }
+            settings.releaseOnIdleSeconds = static_cast<int>(val);
+        }
+
+        SaveSettings(settings);
+        if (settings.enabled)
+            ScheduleTipiFeatureFlags();
+        if (settings.enabled && settings.releaseOnIdleSeconds > 0)
+            ScheduleIdleReleaseIfNeeded();
+        else
+            CancelIdleRelease();
+
+        _onChanged.FireEvent(*this);
+        Logger::Info("%s: autoSwitch updated (enabled=%s, requireInEarBle=%s, pauseOnExternalTakeover=%s, releaseOnIdleSeconds=%d)",
+                     device.GetName().c_str(),
+                     settings.enabled ? "true" : "false",
+                     settings.requireInEarBle ? "true" : "false",
+                     settings.pauseOnExternalTakeover ? "true" : "false",
+                     settings.releaseOnIdleSeconds);
+    }
+}

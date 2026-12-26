@@ -31,8 +31,8 @@ ADD ./CMakeLists.txt /app/CMakeLists.txt
 WORKDIR /app/build
 
 # RUN cmake -DCMAKE_BUILD_TYPE=Debug ../
-RUN cmake -DCMAKE_BUILD_TYPE=Release ../
-RUN cmake --build ./
+RUN cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_BUILD_RPATH="\$ORIGIN/lib" -DCMAKE_INSTALL_RPATH="\$ORIGIN/lib" -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,\$ORIGIN/lib" ../
+RUN cmake --build ./ -j$(nproc)
 
 FROM scratch AS copy_results_stage
 

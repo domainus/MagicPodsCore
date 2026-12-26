@@ -144,8 +144,41 @@ namespace MagicPodsCore
                 self);
 
             }
+            else if (facility == PA_SUBSCRIPTION_EVENT_SINK_INPUT) {
+                if (type == PA_SUBSCRIPTION_EVENT_REMOVE) {
+                    self->RemoveSinkInput(idx);
+                } else if (type == PA_SUBSCRIPTION_EVENT_NEW || type == PA_SUBSCRIPTION_EVENT_CHANGE) {
+                    pa_operation* op = pa_context_get_sink_input_info(
+                        c,
+                        idx,
+                        [](pa_context*, const pa_sink_input_info* info, int eol, void* userdata) {
+                            if (eol || !info) return;
+                            static_cast<PulseAudioClient*>(userdata)->UpdateSinkInput(info);
+                        },
+                        self);
+                    if (op)
+                        pa_operation_unref(op);
+                }
+            }
         }, this);
-        pa_context_subscribe(ctx, static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_CARD), nullptr, nullptr);
+        pa_context_subscribe(
+            ctx,
+            static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_CARD | PA_SUBSCRIPTION_MASK_SINK_INPUT),
+            nullptr,
+            nullptr);
+
+        // Seed currently active sink inputs silently so pre-existing idle streams
+        // (e.g. background ALSA apps) do not emit a false playback-start event.
+        if (pa_operation* listOp = pa_context_get_sink_input_info_list(
+                ctx,
+                [](pa_context*, const pa_sink_input_info* info, int eol, void* userdata) {
+                    if (eol || !info) return;
+                    static_cast<PulseAudioClient*>(userdata)->UpdateSinkInput(info, true);
+                },
+                this))
+        {
+            pa_operation_unref(listOp);
+        }
 
         th = std::thread(&PulseAudioClient::MainLoop, this);
     }
@@ -454,8 +487,27 @@ namespace MagicPodsCore
                     return;
 
                 auto& data = *static_cast<CallbackData*>(userdata);
-                if (info->sink == data.SourceSinkIndex)
-                    data.SinkInputIndexes.push_back(info->index);
+                if (info->sink != data.SourceSinkIndex)
+                    return;
+
+                // Never drag internal PipeWire filter-chain outputs (no PA client),
+                // SpatialPods' output, or Blip's idle ALSA streams onto AirPods.
+                if (info->client == PA_INVALID_INDEX)
+                    return;
+                if (info->proplist)
+                {
+                    const char* node = pa_proplist_gets(info->proplist, "node.name");
+                    const char* app = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_NAME);
+                    if (node && (std::string_view{node} == "spatialpods_output" ||
+                                 std::string_view{node}.rfind("effect_output.", 0) == 0 ||
+                                 std::string_view{node} == "alsa_playback.blip" ||
+                                 std::string_view{node} == "pods_a2dp_keepalive"))
+                        return;
+                    if (app && std::string_view{app}.find("[blip]") != std::string_view::npos)
+                        return;
+                }
+
+                data.SinkInputIndexes.push_back(info->index);
             },
             &callbackData);
 
@@ -526,6 +578,12 @@ namespace MagicPodsCore
 
     bool PulseAudioClient::SwitchToCard(const CardInfo& card)
     {
+        if (GetSinkInfoByName("spatialpods_virtual_71").has_value())
+        {
+            Logger::Info("SpatialPods virtual sink active, skipping direct switch to %s", card.name.c_str());
+            return true;
+        }
+
         auto defaultSinkName = GetDefaultSinkName();
         if (!defaultSinkName.has_value())
             return false;
@@ -666,6 +724,186 @@ namespace MagicPodsCore
         if (!connection.Wait(outputOperation))
             return std::nullopt;
         return callbackData.Application;
+    }
+
+    bool PulseAudioClient::IsAutoSwitchTriggerStream(const SinkInputInfo& info)
+    {
+        if (!info.hasClient || info.corked || info.muted)
+            return false;
+
+        auto toLower = [](std::string value) {
+            std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            return value;
+        };
+
+        const std::string role = toLower(info.mediaRole);
+        if (role == "event" || role == "notification")
+            return false;
+
+        const std::string app = toLower(info.applicationName);
+        if (app == "libcanberra" || app == "notification" || app == "speech-dispatcher-dummy" ||
+            app == "pods" ||
+            app.find("spatialpods") != std::string::npos ||
+            app.find("[blip]") != std::string::npos)
+            return false;
+
+        const std::string node = toLower(info.nodeName);
+        if (node == "spatialpods_output" || node == "pods_a2dp_keepalive" ||
+            node == "alsa_playback.blip" ||
+            node.rfind("effect_output.", 0) == 0 ||
+            node.find("spatializer") != std::string::npos ||
+            node.find("spatialpods") != std::string::npos)
+            return false;
+
+        const std::string media = toLower(info.mediaName);
+        if (media == "pods_a2dp_keepalive" || media.find("spatialpods") != std::string::npos)
+            return false;
+
+        return true;
+    }
+
+    bool PulseAudioClient::HasActivePlayback() const
+    {
+        std::lock_guard<std::mutex> lock(_sinkInputsMutex);
+        return _playbackActive;
+    }
+
+    bool PulseAudioClient::IsTriggerStreamActive(uint32_t index) const
+    {
+        std::lock_guard<std::mutex> lock(_sinkInputsMutex);
+        auto it = _sinkInputs.find(index);
+        return it != _sinkInputs.end() && IsAutoSwitchTriggerStream(it->second);
+    }
+
+    bool PulseAudioClient::HasActiveCaptureForCard(const std::string& cardName)
+    {
+        TemporaryPulseConnection connection{};
+        if (!connection.Connect("MagicPodsCore-CaptureCheck"))
+            return false;
+
+        struct SourceData
+        {
+            const std::string& CardName;
+            std::vector<uint32_t> SourceIndexes{};
+        } sourceData{cardName};
+
+        auto srcOp = pa_context_get_source_info_list(
+            connection.Context,
+            [](pa_context*, const pa_source_info* info, int eol, void* userdata)
+            {
+                if (eol || !info)
+                    return;
+                auto& data = *static_cast<SourceData*>(userdata);
+                const char* devName = info->proplist ? pa_proplist_gets(info->proplist, "device.name") : nullptr;
+                const std::string_view name = info->name ? std::string_view{info->name} : std::string_view{};
+                const bool matchesCard = (devName && data.CardName == devName) ||
+                                         name.find("magicpods") != std::string_view::npos;
+                if (matchesCard && info->monitor_of_sink == PA_INVALID_INDEX)
+                    data.SourceIndexes.push_back(info->index);
+            },
+            &sourceData);
+
+        if (!connection.Wait(srcOp) || sourceData.SourceIndexes.empty())
+            return false;
+
+        struct OutputData
+        {
+            const std::vector<uint32_t>& Sources;
+            bool Active{false};
+        } outputData{sourceData.SourceIndexes, false};
+
+        auto outOp = pa_context_get_source_output_info_list(
+            connection.Context,
+            [](pa_context*, const pa_source_output_info* info, int eol, void* userdata)
+            {
+                if (eol || !info || info->corked || info->mute)
+                    return;
+                auto& data = *static_cast<OutputData*>(userdata);
+                if (std::find(data.Sources.begin(), data.Sources.end(), info->source) != data.Sources.end())
+                    data.Active = true;
+            },
+            &outputData);
+
+        if (!connection.Wait(outOp))
+            return false;
+        return outputData.Active;
+    }
+
+    void PulseAudioClient::UpdateSinkInput(const pa_sink_input_info* info, bool fromSeed)
+    {
+        if (!info)
+            return;
+
+        SinkInputInfo entry{};
+        entry.index = info->index;
+        entry.sink = info->sink;
+        entry.hasClient = info->client != PA_INVALID_INDEX;
+        entry.corked = info->corked != 0;
+        entry.muted = info->mute != 0;
+        if (info->proplist)
+        {
+            if (const char* app = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_NAME))
+                entry.applicationName = app;
+            if (const char* role = pa_proplist_gets(info->proplist, PA_PROP_MEDIA_ROLE))
+                entry.mediaRole = role;
+            if (const char* bin = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_PROCESS_BINARY))
+                entry.processBinary = bin;
+            if (const char* media = pa_proplist_gets(info->proplist, PA_PROP_MEDIA_NAME))
+                entry.mediaName = media;
+            if (const char* node = pa_proplist_gets(info->proplist, "node.name"))
+                entry.nodeName = node;
+        }
+
+        const uint32_t streamIndex = entry.index;
+        const bool nowTrigger = IsAutoSwitchTriggerStream(entry);
+        bool streamJustStarted = false;
+        bool changed = false;
+        bool nowActive = false;
+        {
+            std::lock_guard<std::mutex> lock(_sinkInputsMutex);
+            auto it = _sinkInputs.find(streamIndex);
+            const bool wasTrigger = (it != _sinkInputs.end()) && IsAutoSwitchTriggerStream(it->second);
+            streamJustStarted = !fromSeed && !wasTrigger && nowTrigger;
+
+            _sinkInputs[streamIndex] = std::move(entry);
+            nowActive = std::any_of(_sinkInputs.begin(), _sinkInputs.end(), [](const auto& kv) {
+                return IsAutoSwitchTriggerStream(kv.second);
+            });
+            if (nowActive != _playbackActive)
+            {
+                _playbackActive = nowActive;
+                changed = true;
+            }
+        }
+
+        if (changed)
+            _onPlaybackActiveChangedEvent.FireEvent(nowActive);
+        if (streamJustStarted)
+            _onPlaybackStreamStartedEvent.FireEvent(streamIndex);
+    }
+
+    void PulseAudioClient::RemoveSinkInput(uint32_t index)
+    {
+        bool changed = false;
+        bool nowActive = false;
+        {
+            std::lock_guard<std::mutex> lock(_sinkInputsMutex);
+            if (_sinkInputs.erase(index) == 0)
+                return;
+            nowActive = std::any_of(_sinkInputs.begin(), _sinkInputs.end(), [](const auto& kv) {
+                return IsAutoSwitchTriggerStream(kv.second);
+            });
+            if (nowActive != _playbackActive)
+            {
+                _playbackActive = nowActive;
+                changed = true;
+            }
+        }
+
+        if (changed)
+            _onPlaybackActiveChangedEvent.FireEvent(nowActive);
     }
 
     std::string PulseAudioClient::GetNameFromMac(const std::string &mac)

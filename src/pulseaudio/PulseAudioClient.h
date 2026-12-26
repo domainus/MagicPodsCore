@@ -11,10 +11,25 @@
 #include <optional>
 #include <chrono>
 #include <atomic>
+#include <map>
+#include <mutex>
 #include <thread>
 #include "Event.h"
 
 namespace MagicPodsCore{
+
+    struct SinkInputInfo {
+        uint32_t index{PA_INVALID_INDEX};
+        uint32_t sink{PA_INVALID_INDEX};
+        bool hasClient{true};
+        bool corked{true};
+        bool muted{false};
+        std::string applicationName;
+        std::string mediaRole;
+        std::string processBinary;
+        std::string mediaName;
+        std::string nodeName;
+    };
 
     struct CardInfo {
         uint32_t index{PA_INVALID_INDEX};
@@ -68,8 +83,23 @@ namespace MagicPodsCore{
             Event<CardInfo>& GatAudioCardPropertyChangedEvent() {
                 return _onAudioCardPropertyChangedEvent;
             }
+            Event<bool>& GetPlaybackActiveChangedEvent() {
+                return _onPlaybackActiveChangedEvent;
+            }
+            Event<uint32_t>& GetPlaybackStreamStartedEvent() {
+                return _onPlaybackStreamStartedEvent;
+            }
+            bool HasActivePlayback() const;
+            bool IsTriggerStreamActive(uint32_t index) const;
+            bool HasActiveCaptureForCard(const std::string& cardName);
+            static bool IsAutoSwitchTriggerStream(const SinkInputInfo& info);
         private:
             Event<CardInfo> _onAudioCardPropertyChangedEvent{};
+            Event<bool> _onPlaybackActiveChangedEvent{};
+            Event<uint32_t> _onPlaybackStreamStartedEvent{};
+            mutable std::mutex _sinkInputsMutex{};
+            std::map<uint32_t, SinkInputInfo> _sinkInputs{};
+            bool _playbackActive{false};
             std::atomic<bool> ready{false};
             std::atomic<bool> stop{false};
             std::thread th;
@@ -79,6 +109,8 @@ namespace MagicPodsCore{
             void StopLoop();
             bool WaitReady(std::chrono::milliseconds timeout = std::chrono::seconds(3));
             bool SwitchOutput(const SinkInfo& source, const SinkInfo& destination);
+            void UpdateSinkInput(const pa_sink_input_info* info, bool fromSeed = false);
+            void RemoveSinkInput(uint32_t index);
             void Free();
 
     };

@@ -51,6 +51,9 @@ namespace MagicPodsCore
                     if (!Aes::VerifyRPA(adData.GetAddress(), irk))
                         continue;
 
+                    if (auto inEar = AppAnimationCapability::ParseBleInEar(bytes, this->device.GetProductId()); inEar.has_value())
+                        this->device.UpdateBleInEar(inEar.value());
+
                     std::optional<bleData> toFire{};
                     {
                         std::lock_guard<std::mutex> lock(locker);
@@ -337,5 +340,38 @@ namespace MagicPodsCore
             }
         }
         return data;
+    }
+
+    std::optional<bool> AppAnimationCapability::ParseBleInEar(const std::vector<uint8_t> &buffer, unsigned short model)
+    {
+        if (buffer.size() < 27)
+            return std::nullopt;
+
+        if (buffer[0] != 0x07 || buffer[1] != 0x19)
+            return std::nullopt;
+
+        if (buffer[1] + 2 != buffer.size())
+            return std::nullopt;
+
+        uint16_t leModel = (static_cast<uint16_t>(buffer[4]) << 8) | buffer[3];
+        if (leModel != model || !IsAnimationSupport(model))
+            return std::nullopt;
+
+        const uint8_t utp = buffer[5];
+        const uint8_t capCount = buffer[8];
+        const auto aapModel = static_cast<AapModelIds>(leModel);
+
+        if (aapModel == AapModelIds::airpodsmax ||
+            aapModel == AapModelIds::airpodsmax2024 ||
+            aapModel == AapModelIds::airpodsmax2)
+        {
+            const bool isPopup = (capCount >> 4) == 8;
+            return !isPopup && (utp & 0b0010'0010) == 0b0010'0010;
+        }
+
+        const bool bothInCase = (utp & 0b0000'0100) != 0;
+        const bool primaryInEar = (utp & 0b0000'0010) != 0;
+        const bool secondaryInEar = (utp & 0b0000'1000) != 0;
+        return !bothInCase && (primaryInEar || secondaryInEar);
     }
 }

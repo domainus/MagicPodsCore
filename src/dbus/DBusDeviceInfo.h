@@ -19,6 +19,7 @@ namespace MagicPodsCore {
         std::unique_ptr<sdbus::IProxy> _deviceProxy{};
 
         std::string _address{};
+        std::string _adapterAddress{};
         unsigned short _productId{};
         unsigned short _vendorId{};
         std::vector<std::string> _uuids{};
@@ -42,6 +43,10 @@ namespace MagicPodsCore {
 
         const std::string& GetAddress() const {
             return _address;
+        }
+
+        const std::string& GetAdapterAddress() const {
+            return _adapterAddress;
         }
 
         unsigned short GetProductId() const {
@@ -90,6 +95,8 @@ namespace MagicPodsCore {
 
         void Connect();
         void ConnectAsync(std::function<void(const sdbus::Error*)>&& callback);
+        void ConnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback);
+        void DisconnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback);
         void Disconnect();
         void DisconnectAsync(std::function<void(const sdbus::Error*)>&& callback);
 

@@ -46,7 +46,11 @@ namespace MagicPodsCore
         bool TestPressAndHoldAirPodMode();
         bool TestPressAndHoldAirPodModeWatcher();
         bool TestPressAndHoldAirPodModeAnc();
-        bool TestStemControlPackets();        
+        bool TestStemControlPackets();
+        bool TestBleInEarDetection();
+        bool TestAutoSwitchStreamFilter();
+        bool TestAutoSwitchStateMachine();
+        bool TestAutoSwitchTipiPackets();
         void Test(const char *name, bool b);
 
     public:

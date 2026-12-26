@@ -12,6 +12,7 @@
 #include <thread>
 #include <sys/ioctl.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <exception>
 #include <cerrno>
 #include <cstring>
@@ -189,13 +190,41 @@ namespace MagicPodsCore {
         addr.l2_psm = htobs(0x1001);					/* server's port number */
         str2ba(_address.c_str(), &addr.l2_bdaddr);		/* server's Bluetooth Address */
 
-        /* connect to server */
-        if(connect(_socket, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-            Logger::Error("%s L2CAP connect failed: %s", _address.c_str(), strerror(errno));
-            // A failed attempt must not keep its descriptor, Start() is retried while the adapter still reports the device as connected.
-            CloseSocket();
-            return false;
+        /* connect to server with bounded timeout so unreachable buds cannot stall lifecycle */
+        constexpr int L2CAP_CONNECT_TIMEOUT_MS = 6000;
+        const int origFlags = fcntl(_socket, F_GETFL, 0);
+        if (origFlags >= 0)
+            fcntl(_socket, F_SETFL, origFlags | O_NONBLOCK);
+
+        int rc = connect(_socket, (struct sockaddr *)&addr, sizeof(addr));
+        if (rc != 0) {
+            if (errno != EINPROGRESS) {
+                Logger::Error("%s L2CAP connect failed: %s", _address.c_str(), strerror(errno));
+                CloseSocket();
+                return false;
+            }
+
+            struct pollfd pfd{};
+            pfd.fd = _socket;
+            pfd.events = POLLOUT;
+            int pollRc = poll(&pfd, 1, L2CAP_CONNECT_TIMEOUT_MS);
+            if (pollRc <= 0) {
+                Logger::Error("%s L2CAP connect %s", _address.c_str(), pollRc == 0 ? "timed out" : strerror(errno));
+                CloseSocket();
+                return false;
+            }
+
+            int soErr = 0;
+            socklen_t soErrLen = sizeof(soErr);
+            if (getsockopt(_socket, SOL_SOCKET, SO_ERROR, &soErr, &soErrLen) != 0 || soErr != 0) {
+                Logger::Error("%s L2CAP connect failed: %s", _address.c_str(), strerror(soErr != 0 ? soErr : errno));
+                CloseSocket();
+                return false;
+            }
         }
+
+        if (origFlags >= 0)
+            fcntl(_socket, F_SETFL, origFlags);
 
         return true;
     }

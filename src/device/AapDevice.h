@@ -4,6 +4,11 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <mutex>
+
 #include "Event.h"
 #include "Device.h"
 #include "sdk/aap/setters/AapRequest.h"
@@ -26,13 +31,26 @@ namespace MagicPodsCore
         Event<const std::vector<unsigned char>> _onResponseDataRecived{};
         Event<const BleAdertisingData> _onLeDataReceived{};        
         Event<const nlohmann::json> _onAnimationTriggered{};
+        Event<bool> _onExternalTakeoverEvent{};
+        Event<bool> _onHeadTrackingActiveChangedEvent{};
         bool _earDetectionVolumeReductionActive{false};
         bool _conversationAwarenessVolumeReductionActive{false};
         bool _volumeReduced{false};
         std::string _volumeSinkName{};
         pa_cvolume _savedVolume{};
         pa_cvolume _reducedVolume{};
+        mutable std::mutex _blePresenceMutex{};
+        bool _bleInEar{false};
+        std::chrono::steady_clock::time_point _bleLastSeen{};
+        std::atomic<bool> _hasEstablishedSession{false};
+        std::atomic<bool> _autoSwitchYieldEnabled{false};
+        std::atomic<bool> _takeoverInProgress{false};
+        std::atomic<bool> _headTrackingActive{false};
         void OnResponseDataReceived(const std::vector<unsigned char> &data) override;
+        bool ShouldRestartClientAfterConnectionLost() const override;
+        void OnClientConnectionLost() override;
+        void OnDeviceDisconnected(bool wasLocalDisconnect) override;
+        bool IsTakeoverInProgress() const override { return _takeoverInProgress.load(); }
 
     public:
         explicit AapDevice(std::shared_ptr<DBusDeviceInfo> deviceInfo, std::shared_ptr<PulseAudioClient> audioClient, std::shared_ptr<SettingsService> settingsService, std::shared_ptr<MediaController> mediaController, std::shared_ptr<DBusBasedBleAdvertisingService> bleService);
@@ -51,6 +69,24 @@ namespace MagicPodsCore
         {
             return _onAnimationTriggered;
         }
+
+        Event<bool> &GetExternalTakeoverEvent()
+        {
+            return _onExternalTakeoverEvent;
+        }
+
+        Event<bool> &GetHeadTrackingActiveChangedEvent()
+        {
+            return _onHeadTrackingActiveChangedEvent;
+        }
+
+        void UpdateBleInEar(bool inEar);
+        bool IsBleInEarFresh(std::chrono::seconds maxAge) const;
+        void SetAutoSwitchYieldEnabled(bool enabled);
+        void SetHeadTrackingActive(bool active);
+        bool IsHeadTrackingActive() const { return _headTrackingActive.load(); }
+        bool TakeOverAsync(std::function<void(bool)> onComplete = {});
+        void ReleaseAudioProfileAsync();
 
         void SendData(const AapRequest &setter);
         void FireAnimation(const nlohmann::json &json);

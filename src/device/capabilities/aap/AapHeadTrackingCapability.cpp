@@ -7,11 +7,13 @@
 #include "sdk/aap/enums/AapModelIds.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <thread>
 #include <unistd.h>
 
 namespace MagicPodsCore
@@ -241,8 +243,10 @@ namespace MagicPodsCore
 
     AapHeadTrackingCapability::~AapHeadTrackingCapability()
     {
+        ++_startGeneration;
         if (_enabled.load())
             SendStopPackets();
+        device.SetHeadTrackingActive(false);
         CloseImuSocket();
     }
 
@@ -363,24 +367,46 @@ namespace MagicPodsCore
 
         const bool want = cap["selected"].get<bool>();
         const bool prev = _enabled.exchange(want);
-        if (want == prev)
-            return;
 
         if (want)
         {
-            Logger::Info("Head tracking enabled via API");
+            device.SetHeadTrackingActive(true);
+            const uint64_t gen = ++_startGeneration;
+            if (!prev)
+                Logger::Info("Head tracking enabled via API");
             SendStartPackets();
+
+            // Re-send once after async AAP startup packets (AapInitExt) finish draining so
+            // head tracking starts immediately even when SpatialPods enables it right on reconnect.
+            std::weak_ptr<Device> weakDevice = device.weak_from_this();
+            std::thread([this, weakDevice, gen]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(700));
+                auto locked = weakDevice.lock();
+                if (!locked)
+                    return;
+                if (_startGeneration.load() == gen && _enabled.load() && device.GetConnected())
+                    SendStartPackets();
+            }).detach();
+
+            if (!prev)
+                _onChanged.FireEvent(*this);
         }
         else
         {
+            ++_startGeneration;
+            device.SetHeadTrackingActive(false);
+            if (!prev)
+                return;
             Logger::Info("Head tracking disabled via API");
             SendStopPackets();
+            _onChanged.FireEvent(*this);
         }
-        _onChanged.FireEvent(*this);
     }
 
     void AapHeadTrackingCapability::Reset()
     {
+        ++_startGeneration;
+        device.SetHeadTrackingActive(false);
         if (_enabled.exchange(false))
             _onChanged.FireEvent(*this);
         isAvailable = true;

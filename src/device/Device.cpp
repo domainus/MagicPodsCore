@@ -71,7 +71,11 @@ namespace MagicPodsCore {
             clientConnectionLostEventId = _client->GetOnConnectionLostEvent().Subscribe([this](size_t id, const std::string &address)
             {
                 Logger::Info("%s: client connection lost while still reported as connected", GetName().c_str());
-                RestartClientAfterConnectionLost();
+                OnClientConnectionLost();
+                if (ShouldRestartClientAfterConnectionLost())
+                    RestartClientAfterConnectionLost();
+                else
+                    SetClientState(ClientState::Disconnected);
             });
         }
 
@@ -81,23 +85,33 @@ namespace MagicPodsCore {
         });
 
         _deviceConnectedStatusChangedEvent = _deviceInfo->GetConnectionStatus().GetEvent().Subscribe([this](size_t listenerId, bool newConnectedValue) {
-            if (_connected != newConnectedValue) {
+            bool changed = (_connected != newConnectedValue);
+            if (changed) {
                 _connected = newConnectedValue;
                 Logger::Debug("%s: PropertiesChanged:Connected %s",GetName().c_str(), _connected ? "true" : "false");
                 _onConnectedPropertyChangedEvent.FireEvent(_connected);
+            }
+            if (_connected) {
+                _localDisconnectRequested = false;
             }
             if (_client){
                 if (_connected){
                     // Attempts spent on the previous connection are not held against the new one
                     _clientReconnectAttempts = 0;
-                    StartClient();
-                    Logger::Info("%s _client started from PropertiesChanged", GetName().c_str());
+                    if (!IsTakeoverInProgress()) {
+                        StartClient();
+                        Logger::Info("%s _client started from PropertiesChanged", GetName().c_str());
+                    }
                 }
                 else{
                     _client->Stop();
                     SetClientState(ClientState::Disconnected);
                     Logger::Info("%s _client stopped from PropertiesChanged", GetName().c_str());
                 }
+            }
+            if (changed && !_connected) {
+                const bool wasLocal = _localDisconnectRequested.exchange(false);
+                OnDeviceDisconnected(wasLocal);
             }
         });
 
@@ -153,16 +167,32 @@ namespace MagicPodsCore {
     bool Device::TryStartClient()
     {
         _client->Start([this](Client& client) {
-            for (auto& data: this->_clientStartData){
-                // Some devices send the start data to discover something and have no use for the rest of it once answered
-                if (ShouldStopSendingStartData()){
-                    Logger::Debug("%s: start data is no longer needed, skipping the rest", GetName().c_str());
-                    break;
-                }
+            if (_clientStartData.empty())
+                return;
 
-                client.SendData(data);
-                std::this_thread::sleep_for(std::chrono::milliseconds(300));
-            }
+            // Send the initial handshake immediately without blocking the caller.
+            if (!ShouldStopSendingStartData())
+                client.SendData(_clientStartData.front());
+
+            if (_clientStartData.size() <= 1)
+                return;
+
+            // Drain remaining startup packets asynchronously so takeover/A2DP is never stalled by sleeps.
+            std::thread([weakDevice = weak_from_this()]() {
+                for (size_t i = 1;; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    auto dev = weakDevice.lock();
+                    if (!dev || !dev->_client || !dev->_client->IsStarted())
+                        break;
+                    if (i >= dev->_clientStartData.size())
+                        break;
+                    if (dev->ShouldStopSendingStartData()) {
+                        Logger::Debug("%s: start data is no longer needed, skipping the rest", dev->GetName().c_str());
+                        break;
+                    }
+                    dev->_client->SendData(dev->_clientStartData[i]);
+                }
+            }).detach();
         });
 
         return _client->IsStarted();
@@ -209,11 +239,21 @@ namespace MagicPodsCore {
         _deviceInfo->ConnectAsync(std::move(callback));
     }
 
+    void Device::ConnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback) {
+        _deviceInfo->ConnectProfileAsync(uuid, std::move(callback));
+    }
+
+    void Device::DisconnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback) {
+        _deviceInfo->DisconnectProfileAsync(uuid, std::move(callback));
+    }
+
     void Device::Disconnect() {
+        _localDisconnectRequested = true;
         _deviceInfo->Disconnect();
     }
 
     void Device::DisconnectAsync(std::function<void(const sdbus::Error*)>&& callback) {
+        _localDisconnectRequested = true;
         _deviceInfo->DisconnectAsync(std::move(callback));
     }
 

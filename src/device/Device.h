@@ -46,12 +46,12 @@ namespace MagicPodsCore {
         size_t clientConnectionLostEventId{};
         std::atomic<int> _clientReconnectAttempts{0};
         std::atomic<bool> _clientRestartPending{false};
+        std::atomic<bool> _localDisconnectRequested{false};
         size_t _deviceConnectedStatusChangedEvent{};
         size_t _deviceHandsFreeBatteryStatusChangedEvent{};
         virtual void OnResponseDataReceived(const std::vector<unsigned char> &data) = 0;
         void SubscribeCapabilitiesChanges();
         void UnsubscribeCapabilitiesChanges();
-        bool TryStartClient();
         void StartClient();
         void RestartClientAfterConnectionLost();
         void SetClientState(ClientState state);
@@ -64,8 +64,15 @@ namespace MagicPodsCore {
         std::vector<std::unique_ptr<Capability>> capabilities{};
         std::vector<size_t> capabilityEventIds{};
         void Init();
+        bool TryStartClient();
         // Lets a device stop the start data early once it served its purpose.
         virtual bool ShouldStopSendingStartData() const { return false; }
+        // Allows AAP devices to yield cleanly when an Apple host takes over the link.
+        virtual bool ShouldRestartClientAfterConnectionLost() const { return true; }
+        virtual void OnClientConnectionLost() {}
+        virtual void OnDeviceDisconnected(bool wasLocalDisconnect) {}
+        virtual bool IsTakeoverInProgress() const { return false; }
+        bool IsLocalDisconnectRequested() const { return _localDisconnectRequested.load(); }
 
     public:
         Device(std::shared_ptr<DBusDeviceInfo> deviceInfo, std::shared_ptr<PulseAudioClient> audioClient, std::shared_ptr<SettingsService> settingsService, std::shared_ptr<MediaController> mediaController);
@@ -80,6 +87,11 @@ namespace MagicPodsCore {
         const std::string& GetAddress() const {
             std::lock_guard lock{_propertyMutex};
             return _deviceInfo->GetAddress();
+        }
+
+        const std::string& GetAdapterAddress() const {
+            std::lock_guard lock{_propertyMutex};
+            return _deviceInfo->GetAdapterAddress();
         }
 
         bool GetConnected() const {
@@ -145,6 +157,8 @@ namespace MagicPodsCore {
 
         void Connect(); // TODO: может полностью перейти на Async?
         void ConnectAsync(std::function<void(const sdbus::Error*)>&& callback);
+        void ConnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback);
+        void DisconnectProfileAsync(const std::string& uuid, std::function<void(const sdbus::Error*)>&& callback);
 
         void Disconnect(); // TODO: может полностью перейти на Async?
         void DisconnectAsync(std::function<void(const sdbus::Error*)>&& callback);

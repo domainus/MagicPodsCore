@@ -16,6 +16,7 @@ namespace MagicPodsCore
     {
     private:
         std::atomic<bool> _enabled{false};
+        std::atomic<uint64_t> _startGeneration{0};
         int _imuSocket{-1};
         std::string _imuSocketPath{};
 

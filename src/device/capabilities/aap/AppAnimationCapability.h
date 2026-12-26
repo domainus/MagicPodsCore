@@ -113,5 +113,6 @@ namespace MagicPodsCore
         void SetFromJson(const nlohmann::json &json) override {};
 
         static std::optional<bleData> ParseBle(const std::vector<uint8_t> &buffer, unsigned short model, const std::string &enc = {});
+        static std::optional<bool> ParseBleInEar(const std::vector<uint8_t> &buffer, unsigned short model);
     };
 }

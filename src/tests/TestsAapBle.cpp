@@ -4,6 +4,7 @@
 
 #include "TestsAapBle.h"
 #include "device/capabilities/aap/AppAnimationCapability.h"
+#include "device/capabilities/aap/AapAutoSwitchCapability.h"
 #include "device/capabilities/aap/AapHighResolutionMicrophoneCapability.h"
 #include "device/capabilities/aap/AapCustomEqCapability.h"
 #include "device/capabilities/aap/AapStemControlCapability.h"
@@ -74,6 +75,10 @@ TestsAapBle::TestsAapBle()
     Test("TestPressAndHoldAirPodModeWatcher", TestPressAndHoldAirPodModeWatcher());
     Test("TestPressAndHoldAirPodModeAnc", TestPressAndHoldAirPodModeAnc());
     Test("TestStemControlPackets", TestStemControlPackets());
+    Test("TestBleInEarDetection", TestBleInEarDetection());
+    Test("TestAutoSwitchStreamFilter", TestAutoSwitchStreamFilter());
+    Test("TestAutoSwitchStateMachine", TestAutoSwitchStateMachine());
+    Test("TestAutoSwitchTipiPackets", TestAutoSwitchTipiPackets());
 }
 
 bool TestsAapBle::TestMicrophoneWatcherDemux()
@@ -843,6 +848,226 @@ bool TestsAapBle::TestPrivateAirPods2_8(const std::string &enc)
         true);
     std::optional<bleData> actual = AppAnimationCapability::ParseBle(StringUtils::HexStringToBytes("0719010f2055aaf701000474a70931b203722fe2d40dda81d0e64c"), static_cast<unsigned short>(expected.model), enc);
     return (actual.has_value() && actual.value() == expected);
+}
+
+bool TestsAapBle::TestBleInEarDetection()
+{
+    // AirPods Max worn (utp=0x22, capCount=0x00) -> true
+    auto maxInEar = AppAnimationCapability::ParseBleInEar(
+        StringUtils::HexStringToBytes("0719010a20220580000f45e80d9bb8e51897326a99455bb1cff367"),
+        static_cast<unsigned short>(AapModelIds::airpodsmax));
+
+    // AirPods Max popup (utp=0x02, capCount=0x82) -> false
+    auto maxPopup = AppAnimationCapability::ParseBleInEar(
+        StringUtils::HexStringToBytes("0719010a20020480820f400185c65a0aff9097826bd7c542e1cc55"),
+        static_cast<unsigned short>(AapModelIds::airpodsmax));
+
+    // AirPods 2 in ear (utp=0x53: bit 1 set, bit 2 clear) -> true
+    auto pods2InEar = AppAnimationCapability::ParseBleInEar(
+        StringUtils::HexStringToBytes("0719010f2053a9960200050185c65a0aff9097826bd7c542e1cc55"),
+        static_cast<unsigned short>(AapModelIds::airpods2));
+
+    // AirPods 2 both in case (utp=0x75: bit 2 set) -> false
+    auto pods2InCase = AppAnimationCapability::ParseBleInEar(
+        StringUtils::HexStringToBytes("0719010f2075aab7010000fc5e182d7502ec13733292d933061b3c"),
+        static_cast<unsigned short>(AapModelIds::airpods2));
+
+    // AirPods 2 out of case but not worn (utp=0x21) -> false
+    auto pods2NotWorn = AppAnimationCapability::ParseBleInEar(
+        StringUtils::HexStringToBytes("0719010f2021998f0100044f8e71ff6d69604976eb7eb8cc959e59"),
+        static_cast<unsigned short>(AapModelIds::airpods2));
+
+    return maxInEar.has_value() && maxInEar.value() &&
+           maxPopup.has_value() && !maxPopup.value() &&
+           pods2InEar.has_value() && pods2InEar.value() &&
+           pods2InCase.has_value() && !pods2InCase.value() &&
+           pods2NotWorn.has_value() && !pods2NotWorn.value();
+}
+
+bool TestsAapBle::TestAutoSwitchStreamFilter()
+{
+    SinkInputInfo gameStream{};
+    gameStream.corked = false;
+    gameStream.muted = false;
+    gameStream.applicationName = "Hollow Knight";
+    gameStream.mediaRole = "game";
+
+    SinkInputInfo corkedStream = gameStream;
+    corkedStream.corked = true;
+
+    SinkInputInfo mutedStream = gameStream;
+    mutedStream.muted = true;
+
+    SinkInputInfo uiClick{};
+    uiClick.corked = false;
+    uiClick.muted = false;
+    uiClick.applicationName = "Steam";
+    uiClick.mediaRole = "event";
+
+    SinkInputInfo notifyDaemon{};
+    notifyDaemon.corked = false;
+    notifyDaemon.muted = false;
+    notifyDaemon.applicationName = "libcanberra";
+
+    SinkInputInfo spatialPodsOutput{};
+    spatialPodsOutput.corked = false;
+    spatialPodsOutput.muted = false;
+    spatialPodsOutput.nodeName = "spatialpods_output";
+    spatialPodsOutput.mediaName = "SpatialPods Virtual 7.1";
+
+    SinkInputInfo podsKeepalive{};
+    podsKeepalive.corked = false;
+    podsKeepalive.muted = false;
+    podsKeepalive.applicationName = "pods";
+    podsKeepalive.nodeName = "pods_a2dp_keepalive";
+
+    SinkInputInfo blipIdle{};
+    blipIdle.corked = false;
+    blipIdle.muted = false;
+    blipIdle.applicationName = "PipeWire ALSA [blip]";
+    blipIdle.nodeName = "alsa_playback.blip";
+
+    SinkInputInfo effectOutput{};
+    effectOutput.corked = false;
+    effectOutput.muted = false;
+    effectOutput.nodeName = "effect_output.spatializer";
+    effectOutput.mediaName = "Virtual Headphone Surround";
+
+    SinkInputInfo clientlessFilter = gameStream;
+    clientlessFilter.hasClient = false;
+
+    return PulseAudioClient::IsAutoSwitchTriggerStream(gameStream) &&
+           !PulseAudioClient::IsAutoSwitchTriggerStream(corkedStream) &&
+           !PulseAudioClient::IsAutoSwitchTriggerStream(mutedStream) &&
+           !PulseAudioClient::IsAutoSwitchTriggerStream(uiClick) &&
+           !PulseAudioClient::IsAutoSwitchTriggerStream(notifyDaemon) &&
+           !PulseAudioClient::IsAutoSwitchTriggerStream(spatialPodsOutput) &&
+           !PulseAudioClient::IsAutoSwitchTriggerStream(podsKeepalive) &&
+           !PulseAudioClient::IsAutoSwitchTriggerStream(blipIdle) &&
+           !PulseAudioClient::IsAutoSwitchTriggerStream(effectOutput) &&
+           !PulseAudioClient::IsAutoSwitchTriggerStream(clientlessFilter);
+}
+
+bool TestsAapBle::TestAutoSwitchStateMachine()
+{
+    using Clock = AapAutoSwitchStateMachine::Clock;
+    AapAutoSwitchStateMachine sm{};
+    AapAutoSwitchSettings settings{};
+    settings.enabled = true;
+    settings.requireInEarBle = true;
+    settings.pauseOnExternalTakeover = true;
+
+    const auto t0 = Clock::now();
+
+    // Stream starts -> must wait for debounce (100ms)
+    sm.OnStreamStarted(101, t0);
+    if (sm.ShouldTriggerTakeover(settings, false, true, true, t0 + std::chrono::milliseconds(50)))
+        return false;
+
+    // Must still be active after debounce, and requires BLE in-ear when requireInEarBle=true
+    if (sm.ShouldTriggerTakeover(settings, false, false, true, t0 + std::chrono::milliseconds(300)))
+        return false;
+    if (sm.ShouldTriggerTakeover(settings, false, true, false, t0 + std::chrono::milliseconds(300)))
+        return false;
+    if (!sm.ShouldTriggerTakeover(settings, false, true, true, t0 + std::chrono::milliseconds(300)))
+        return false;
+
+    // Never triggers if already connected or disabled
+    if (sm.ShouldTriggerTakeover(settings, true, true, true, t0 + std::chrono::milliseconds(300)))
+        return false;
+    AapAutoSwitchSettings disabled = settings;
+    disabled.enabled = false;
+    if (sm.ShouldTriggerTakeover(disabled, false, true, true, t0 + std::chrono::milliseconds(300)))
+        return false;
+
+    // While takeover is in flight, do not double-trigger
+    sm.OnTakeoverStarted();
+    if (sm.ShouldTriggerTakeover(settings, false, true, true, t0 + std::chrono::milliseconds(400)))
+        return false;
+    sm.OnConnected();
+
+    // External Apple takeover: enforces cooldown (5s) AND rejects pre-existing streams
+    const auto t1 = t0 + std::chrono::seconds(5);
+    sm.OnExternalTakeover(t1);
+    if (sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(3)))
+        return false;
+    if (sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(20)))
+        return false;
+
+    // A new stream starting during cooldown is rejected until cooldown expires, then a fresh start works
+    sm.OnStreamStarted(102, t1 + std::chrono::seconds(2));
+    if (sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(3)))
+        return false;
+    sm.OnStreamStarted(103, t1 + std::chrono::seconds(6));
+    if (!sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(7)))
+        return false;
+
+    // Failed takeover applies backoff (15s) and requires a new stream start
+    sm.OnTakeoverStarted();
+    sm.OnTakeoverAttemptFinished(false, t1 + std::chrono::seconds(8));
+    if (sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(15)))
+        return false;
+    sm.OnStreamStarted(104, t1 + std::chrono::seconds(15));
+    if (sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(16)))
+        return false;
+    if (!sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(24)))
+        return false;
+
+    return true;
+}
+
+bool TestsAapBle::TestAutoSwitchTipiPackets()
+{
+    const auto ownsTrue = AapAutoSwitchCapability::BuildOwnsConnectionPacket(true);
+    const auto ownsFalse = AapAutoSwitchCapability::BuildOwnsConnectionPacket(false);
+    if (AapAutoSwitchCapability::ParseOwnsConnectionControl(ownsTrue) != std::optional<bool>{true})
+        return false;
+    if (AapAutoSwitchCapability::ParseOwnsConnectionControl(ownsFalse) != std::optional<bool>{false})
+        return false;
+
+    // 0x2E CONNECTED_DEVICES: 1 peer AA:BB:CC:DD:EE:FF + info1/info2
+    const std::vector<unsigned char> connectedPkt{
+        0x04, 0x00, 0x04, 0x00, 0x2E, 0x00, 0x00, 0x00, 0x01,
+        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02
+    };
+    const auto peers = AapAutoSwitchCapability::ParseConnectedDevicesPacket(connectedPkt);
+    if (peers.size() != 1 || peers[0] != "AA:BB:CC:DD:EE:FF")
+        return false;
+
+    // 0x0E AUDIO_SOURCE: reversed MAC + type 0x02 (MEDIA)
+    const std::vector<unsigned char> audioSrcPkt{
+        0x04, 0x00, 0x04, 0x00, 0x0E, 0x00,
+        0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x02
+    };
+    const auto audioSrc = AapAutoSwitchCapability::ParseAudioSourcePacket(audioSrcPkt);
+    if (!audioSrc.has_value() || audioSrc->first != "AA:BB:CC:DD:EE:FF" || audioSrc->second != 0x02)
+        return false;
+
+    // 0x10 Hijack packet length & header check (matches OPACK 98-byte payload)
+    const auto hijack = AapAutoSwitchCapability::BuildTipiHijackPacket("AA:BB:CC:DD:EE:FF");
+    if (hijack.size() != 112 || hijack[4] != 0x10 || hijack[6] != 0xFF || hijack[11] != 0xAA || hijack[12] != 0x62)
+        return false;
+
+    // 0x11 SMART_ROUTING_RESP ownership release detection
+    std::vector<unsigned char> releaseResp = hijack;
+    releaseResp[4] = 0x11;
+    if (!AapAutoSwitchCapability::IsSmartRoutingOwnershipRelease(releaseResp))
+        return false;
+
+    // 0x10 NewDevice & AddDevice & MediaInfo packets
+    const auto newDev = AapAutoSwitchCapability::BuildTipiNewDevicePacket("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF");
+    const auto addDev = AapAutoSwitchCapability::BuildTipiAddDevicePacket("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF");
+    const auto mediaYes = AapAutoSwitchCapability::BuildTipiMediaInfoPacket("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF", true);
+    const auto mediaNo = AapAutoSwitchCapability::BuildTipiMediaInfoPacket("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF", false);
+    if (newDev.empty() || addDev.empty() || mediaYes.empty() || mediaNo.empty())
+        return false;
+    if (newDev[12] != static_cast<unsigned char>(newDev.size() - 14) ||
+        addDev[12] != static_cast<unsigned char>(addDev.size() - 14) ||
+        mediaYes[12] != static_cast<unsigned char>(mediaYes.size() - 14) ||
+        mediaNo[12] != static_cast<unsigned char>(mediaNo.size() - 14))
+        return false;
+
+    return true;
 }
 
 void TestsAapBle::Test(const char *name, bool b)
