@@ -73,9 +73,10 @@ namespace MagicPodsCore
         AapAutoSwitchStateMachine _stateMachine{};
         std::set<std::string> _connectedPeers{};
         std::set<std::string> _linuxPeers{};
-        std::atomic<bool> _ownsConnection{true};
+        std::atomic<bool> _ownsConnection{false};
         std::atomic<uint64_t> _debounceGeneration{0};
         std::atomic<uint64_t> _idleGeneration{0};
+        std::atomic<uint64_t> _ownershipIdleGeneration{0};
         std::atomic<uint64_t> _tipiInitGeneration{0};
         size_t _streamStartedEventId{0};
         size_t _playbackActiveEventId{0};
@@ -89,8 +90,11 @@ namespace MagicPodsCore
         void EvaluateTakeover(uint32_t streamIndex);
         void ScheduleIdleReleaseIfNeeded();
         void CancelIdleRelease();
+        void ScheduleIdleOwnershipRelease();
+        void CancelIdleOwnershipRelease();
         void ScheduleTipiFeatureFlags();
         void NotifyPeersStreamingState(bool streaming);
+        void SendTipiShowUiToPeers();
         void SendTipiHijackToPeers();
         void HandleRemoteOwnershipYield(const char* reason, bool vacateSlot = false);
 
@@ -111,6 +115,7 @@ namespace MagicPodsCore
         static std::vector<unsigned char> BuildTipiNewDevicePacket(const std::string& selfMac, const std::string& targetMac);
         static std::vector<unsigned char> BuildTipiAddDevicePacket(const std::string& selfMac, const std::string& targetMac);
         static std::vector<unsigned char> BuildTipiMediaInfoPacket(const std::string& selfMac, const std::string& targetMac, bool streaming);
+        static std::vector<unsigned char> BuildTipiShowUiPacket(const std::string& targetMac);
         static std::vector<unsigned char> BuildTipiHijackPacket(const std::string& targetMac);
         static std::vector<std::string> ParseConnectedDevicesPacket(const std::vector<unsigned char>& data);
         static std::optional<std::pair<std::string, uint8_t>> ParseAudioSourcePacket(const std::vector<unsigned char>& data);

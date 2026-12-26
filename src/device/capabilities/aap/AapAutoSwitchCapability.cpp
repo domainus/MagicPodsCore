@@ -187,10 +187,10 @@ namespace MagicPodsCore
 
     std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiFeatureFlagsPacket()
     {
-        // Superset of MagicPodsCore AapInitExt (0x0E) and LibrePods TiPi Smart Routing flags (0xD7).
+        // Full Apple TiPi / Smart Routing feature flags (0xFF, matching LibrePods linux/rust).
         return {
             0x04, 0x00, 0x04, 0x00, OPCODE_SET_FEATURE_FLAGS, 0x00,
-            0xDF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
         };
     }
 
@@ -268,6 +268,14 @@ namespace MagicPodsCore
             payload.push_back(0x30);
             payload.push_back(0x64);
         }
+        return WrapSmartRoutingPacket(targetMac, payload);
+    }
+
+    std::vector<unsigned char> AapAutoSwitchCapability::BuildTipiShowUiPacket(const std::string& targetMac)
+    {
+        std::vector<unsigned char> payload{0x01, 0xE1};
+        AppendOpackString(payload, "SmartRoutingKeyShowNearbyUI");
+        payload.push_back(0x01);
         return WrapSmartRoutingPacket(targetMac, payload);
     }
 
@@ -378,13 +386,98 @@ namespace MagicPodsCore
         const uint64_t gen = ++_tipiInitGeneration;
         std::weak_ptr<Device> weakDevice = device.weak_from_this();
         std::thread([this, weakDevice, gen]() {
+            // Wait until the L2CAP 0x1001 AAP session is actually receiving data so our
+            // packets are never dropped during connect or overwritten by _clientStartData.
+            for (int i = 0; i < 30; ++i)
+            {
+                auto locked = weakDevice.lock();
+                if (!locked || _tipiInitGeneration.load() != gen || !device.GetConnected() || !LoadSettings().enabled)
+                    return;
+                if (device.HasEstablishedSession())
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            auto locked = weakDevice.lock();
+            if (!locked || _tipiInitGeneration.load() != gen || !device.GetConnected() || !LoadSettings().enabled)
+                return;
+
+            device.SendRawData(BuildTipiFeatureFlagsPacket());
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (_tipiInitGeneration.load() != gen || !device.GetConnected() || !LoadSettings().enabled)
+                return;
+
+            // Re-request all AAP notifications AFTER 0x4D=0xFF so AirPods immediately emit
+            // fresh 0x2E (ConnectedDevices), 0x0E (AudioSource), and 0x09 (OwnsConnection).
+            device.SendRawData({0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF, 0xFF, 0xFF, 0xFF});
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (_tipiInitGeneration.load() != gen || !device.GetConnected() || !LoadSettings().enabled)
+                return;
+
+            // Do not keep ownership locked on initial connect when nothing is playing locally;
+            // releasing OwnsConnection=0 lets iPhone/Mac play immediately without disconnecting ACL.
+            auto audioClient = device.GetAudioClient();
+            const bool localActive = audioClient && audioClient->HasActivePlayback();
+            bool micActive = false;
+            if (audioClient && !localActive)
+            {
+                const std::string cardName = audioClient->GetNameFromMac(device.GetAddress());
+                micActive = audioClient->HasActiveCaptureForCard(cardName);
+            }
+            if (!localActive && !micActive && !device.IsTakeoverInProgress())
+            {
+                _ownsConnection.store(false);
+                Logger::Info("%s: connected while idle, releasing AAP OwnsConnection=0 for Apple ecosystem",
+                             device.GetName().c_str());
+                device.SendRawData(BuildOwnsConnectionPacket(false));
+            }
+        }).detach();
+    }
+
+    void AapAutoSwitchCapability::CancelIdleOwnershipRelease()
+    {
+        ++_ownershipIdleGeneration;
+    }
+
+    void AapAutoSwitchCapability::ScheduleIdleOwnershipRelease()
+    {
+        const auto settings = LoadSettings();
+        if (!settings.enabled || !device.GetConnected())
+            return;
+
+        auto audioClient = device.GetAudioClient();
+        if (audioClient && audioClient->HasActivePlayback())
+            return;
+
+        const uint64_t gen = ++_ownershipIdleGeneration;
+        std::weak_ptr<Device> weakDevice = device.weak_from_this();
+        std::thread([this, weakDevice, gen]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
             auto locked = weakDevice.lock();
             if (!locked)
                 return;
-            if (_tipiInitGeneration.load() != gen || !device.GetConnected() || !LoadSettings().enabled)
+            if (_ownershipIdleGeneration.load() != gen)
                 return;
-            device.SendRawData(BuildTipiFeatureFlagsPacket());
+            if (!LoadSettings().enabled || !device.GetConnected() || device.IsTakeoverInProgress())
+                return;
+
+            auto client = device.GetAudioClient();
+            if (client)
+            {
+                if (client->HasActivePlayback())
+                    return;
+                const std::string cardName = client->GetNameFromMac(device.GetAddress());
+                if (client->HasActiveCaptureForCard(cardName))
+                    return;
+            }
+
+            if (_ownsConnection.exchange(false))
+            {
+                Logger::Info("%s: playback idle, releasing AAP OwnsConnection=0 (keeping Bluetooth + A2DP warm)",
+                             device.GetName().c_str());
+                device.SendRawData(BuildOwnsConnectionPacket(false));
+            }
         }).detach();
     }
 
@@ -419,6 +512,21 @@ namespace MagicPodsCore
         }
     }
 
+    void AapAutoSwitchCapability::SendTipiShowUiToPeers()
+    {
+        std::vector<std::string> peers;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            peers.assign(_connectedPeers.begin(), _connectedPeers.end());
+        }
+        for (const auto& peer : peers)
+        {
+            auto pkt = BuildTipiShowUiPacket(peer);
+            if (!pkt.empty())
+                device.SendRawData(pkt);
+        }
+    }
+
     void AapAutoSwitchCapability::SendTipiHijackToPeers()
     {
         std::vector<std::string> peers;
@@ -443,6 +551,7 @@ namespace MagicPodsCore
 
         const bool previouslyOwned = _ownsConnection.exchange(false);
         CancelIdleRelease();
+        CancelIdleOwnershipRelease();
         {
             std::lock_guard<std::mutex> lock(_mutex);
             _stateMachine.OnExternalTakeover(AapAutoSwitchStateMachine::Clock::now());
@@ -504,6 +613,25 @@ namespace MagicPodsCore
         if (opcode == OPCODE_CONNECTED_DEVICES)
         {
             const auto macs = ParseConnectedDevicesPacket(data);
+            if (data.size() >= 9)
+            {
+                const size_t count = static_cast<size_t>(data[8]);
+                std::string summary;
+                size_t offset = 9;
+                for (size_t i = 0; i < count && offset + 8 <= data.size(); ++i, offset += 8)
+                {
+                    if (!summary.empty())
+                        summary += ", ";
+                    char entry[32]{};
+                    std::snprintf(entry, sizeof(entry), "%s(%02X/%02X)",
+                                  FormatMacBytes(data.data() + offset, false).c_str(),
+                                  static_cast<unsigned>(data[offset + 6]),
+                                  static_cast<unsigned>(data[offset + 7]));
+                    summary += entry;
+                }
+                Logger::Info("%s: TiPi ConnectedDevices (count=%zu): %s",
+                             device.GetName().c_str(), count, summary.c_str());
+            }
             std::vector<std::string> newlyAdded;
             {
                 std::lock_guard<std::mutex> lock(_mutex);
@@ -532,7 +660,10 @@ namespace MagicPodsCore
                 }
                 if (device.GetAudioClient() && device.GetAudioClient()->HasActivePlayback())
                 {
+                    auto showUi = BuildTipiShowUiPacket(peer);
                     auto hijack = BuildTipiHijackPacket(peer);
+                    if (!showUi.empty())
+                        device.SendRawData(showUi);
                     if (!hijack.empty())
                         device.SendRawData(hijack);
                 }
@@ -608,11 +739,23 @@ namespace MagicPodsCore
             {
                 if (*owns)
                 {
+                    Logger::Info("%s: AAP OwnsConnection=true confirmed by AirPods", device.GetName().c_str());
                     _ownsConnection.store(true);
                 }
                 else
                 {
-                    HandleRemoteOwnershipYield("AAP OwnsConnection=false");
+                    // Only treat OwnsConnection=false as a remote takeover when we actually owned
+                    // the connection (1 -> 0). Our own idle release sets _ownsConnection=false first,
+                    // so its ACK must not trigger cooldown or switch the desktop sink to speakers.
+                    if (_ownsConnection.load())
+                    {
+                        HandleRemoteOwnershipYield("AAP OwnsConnection=false");
+                    }
+                    else
+                    {
+                        Logger::Info("%s: AAP OwnsConnection=false confirmed by AirPods (idle release)",
+                                     device.GetName().c_str());
+                    }
                 }
             }
         }
@@ -755,9 +898,11 @@ namespace MagicPodsCore
         {
             Logger::Info("%s: playback stream %u active, reclaiming audio via Apple TiPi Smart Routing",
                          device.GetName().c_str(), streamIndex);
+            CancelIdleOwnershipRelease();
             _ownsConnection.store(true);
             device.SendRawData(BuildOwnsConnectionPacket(true));
             NotifyPeersStreamingState(true);
+            SendTipiShowUiToPeers();
             SendTipiHijackToPeers();
         }
         else
@@ -795,6 +940,7 @@ namespace MagicPodsCore
                 [this](size_t, uint32_t streamIndex)
                 {
                     CancelIdleRelease();
+                    CancelIdleOwnershipRelease();
                     uint64_t gen = 0;
                     {
                         std::lock_guard<std::mutex> lock(_mutex);
@@ -809,9 +955,15 @@ namespace MagicPodsCore
                 {
                     NotifyPeersStreamingState(active);
                     if (active)
+                    {
                         CancelIdleRelease();
+                        CancelIdleOwnershipRelease();
+                    }
                     else
+                    {
+                        ScheduleIdleOwnershipRelease();
                         ScheduleIdleReleaseIfNeeded();
+                    }
                 });
         }
 
@@ -820,6 +972,7 @@ namespace MagicPodsCore
             {
                 _ownsConnection.store(false);
                 CancelIdleRelease();
+                CancelIdleOwnershipRelease();
                 {
                     std::lock_guard<std::mutex> lock(_mutex);
                     _stateMachine.OnExternalTakeover(AapAutoSwitchStateMachine::Clock::now());
@@ -839,7 +992,10 @@ namespace MagicPodsCore
             {
                 if (connected)
                 {
-                    _ownsConnection.store(true);
+                    auto audioClient = this->device.GetAudioClient();
+                    const bool localActive = (audioClient && audioClient->HasActivePlayback()) ||
+                                             this->device.IsTakeoverInProgress();
+                    _ownsConnection.store(localActive);
                     {
                         std::lock_guard<std::mutex> lock(_mutex);
                         _stateMachine.OnConnected();
@@ -850,12 +1006,14 @@ namespace MagicPodsCore
                 else
                 {
                     ++_tipiInitGeneration;
+                    _ownsConnection.store(false);
                     {
                         std::lock_guard<std::mutex> lock(_mutex);
                         _connectedPeers.clear();
                         _linuxPeers.clear();
                     }
                     CancelIdleRelease();
+                    CancelIdleOwnershipRelease();
                 }
             });
 
@@ -867,11 +1025,26 @@ namespace MagicPodsCore
                 else
                     ScheduleIdleReleaseIfNeeded();
             });
+
+        // If the AirPods were already connected when magicpodscore started, the
+        // ConnectedPropertyChanged event will not fire; initialize TiPi flags and
+        // release idle ownership immediately so Apple devices are not locked out.
+        if (this->device.GetConnected())
+        {
+            auto audioClient = this->device.GetAudioClient();
+            const bool localActive = (audioClient && audioClient->HasActivePlayback()) ||
+                                     this->device.IsTakeoverInProgress();
+            _ownsConnection.store(localActive);
+            ScheduleTipiFeatureFlags();
+            ScheduleIdleReleaseIfNeeded();
+        }
     }
 
     AapAutoSwitchCapability::~AapAutoSwitchCapability()
     {
         ++_tipiInitGeneration;
+        ++_ownershipIdleGeneration;
+        ++_idleGeneration;
         if (auto audioClient = device.GetAudioClient())
         {
             if (_streamStartedEventId != 0)

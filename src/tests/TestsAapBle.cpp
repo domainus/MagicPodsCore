@@ -1043,6 +1043,15 @@ bool TestsAapBle::TestAutoSwitchTipiPackets()
     if (!audioSrc.has_value() || audioSrc->first != "AA:BB:CC:DD:EE:FF" || audioSrc->second != 0x02)
         return false;
 
+    // 0x4D TiPi feature flags (0xFF) & 0x10 ShowNearbyUI packet checks
+    const auto flagsPkt = AapAutoSwitchCapability::BuildTipiFeatureFlagsPacket();
+    if (flagsPkt.size() != 14 || flagsPkt[4] != 0x4D || flagsPkt[6] != 0xFF)
+        return false;
+
+    const auto showUi = AapAutoSwitchCapability::BuildTipiShowUiPacket("AA:BB:CC:DD:EE:FF");
+    if (showUi.size() != 45 || showUi[4] != 0x10 || showUi[12] != 31 || showUi[16] != 0x5B || showUi.back() != 0x01)
+        return false;
+
     // 0x10 Hijack packet length & header check (matches OPACK 98-byte payload)
     const auto hijack = AapAutoSwitchCapability::BuildTipiHijackPacket("AA:BB:CC:DD:EE:FF");
     if (hijack.size() != 112 || hijack[4] != 0x10 || hijack[6] != 0xFF || hijack[11] != 0xAA || hijack[12] != 0x62)

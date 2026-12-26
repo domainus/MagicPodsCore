@@ -50,7 +50,6 @@ namespace MagicPodsCore
         bool ShouldRestartClientAfterConnectionLost() const override;
         void OnClientConnectionLost() override;
         void OnDeviceDisconnected(bool wasLocalDisconnect) override;
-        bool IsTakeoverInProgress() const override { return _takeoverInProgress.load(); }
 
     public:
         explicit AapDevice(std::shared_ptr<DBusDeviceInfo> deviceInfo, std::shared_ptr<PulseAudioClient> audioClient, std::shared_ptr<SettingsService> settingsService, std::shared_ptr<MediaController> mediaController, std::shared_ptr<DBusBasedBleAdvertisingService> bleService);
@@ -85,6 +84,8 @@ namespace MagicPodsCore
         void SetAutoSwitchYieldEnabled(bool enabled);
         void SetHeadTrackingActive(bool active);
         bool IsHeadTrackingActive() const { return _headTrackingActive.load(); }
+        bool HasEstablishedSession() const { return _hasEstablishedSession.load(); }
+        bool IsTakeoverInProgress() const override { return _takeoverInProgress.load(); }
         bool TakeOverAsync(std::function<void(bool)> onComplete = {});
         void ReleaseAudioProfileAsync();
 
