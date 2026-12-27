@@ -114,5 +114,8 @@ namespace MagicPodsCore
 
         static std::optional<bleData> ParseBle(const std::vector<uint8_t> &buffer, unsigned short model, const std::string &enc = {});
         static std::optional<bool> ParseBleInEar(const std::vector<uint8_t> &buffer, unsigned short model);
+        // Decodes byte 10 of Apple's Proximity Pairing BLE payload into (hostCount, audioState).
+        // hostCount: 0..2 connected BR/EDR hosts; audioState: 0=Idle, 1=Music, 2=Call, 3=Ringing.
+        static std::optional<std::pair<uint8_t, uint8_t>> ParseBleConnectionState(const std::vector<uint8_t> &buffer, unsigned short model);
     };
 }

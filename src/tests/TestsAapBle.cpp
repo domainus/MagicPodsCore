@@ -877,11 +877,33 @@ bool TestsAapBle::TestBleInEarDetection()
         StringUtils::HexStringToBytes("0719010f2021998f0100044f8e71ff6d69604976eb7eb8cc959e59"),
         static_cast<unsigned short>(AapModelIds::airpods2));
 
+    // BLE byte 10 connection state: hostCount + audioState
+    auto maxState = AppAnimationCapability::ParseBleConnectionState(
+        StringUtils::HexStringToBytes("0719010a20220580000f45e80d9bb8e51897326a99455bb1cff367"),
+        static_cast<unsigned short>(AapModelIds::airpodsmax));
+    auto pods2Music = AppAnimationCapability::ParseBleConnectionState(
+        StringUtils::HexStringToBytes("0719010f2053a9960200050185c65a0aff9097826bd7c542e1cc55"),
+        static_cast<unsigned short>(AapModelIds::airpods2));
+    auto pods2InCaseState = AppAnimationCapability::ParseBleConnectionState(
+        StringUtils::HexStringToBytes("0719010f2075aab7010000fc5e182d7502ec13733292d933061b3c"),
+        static_cast<unsigned short>(AapModelIds::airpods2));
+    auto pods2IdleState = AppAnimationCapability::ParseBleConnectionState(
+        StringUtils::HexStringToBytes("0719010f2021998f0100044f8e71ff6d69604976eb7eb8cc959e59"),
+        static_cast<unsigned short>(AapModelIds::airpods2));
+    auto pods2TwoHostCall = AppAnimationCapability::ParseBleConnectionState(
+        StringUtils::HexStringToBytes("0719010f2053a99602000a0185c65a0aff9097826bd7c542e1cc55"),
+        static_cast<unsigned short>(AapModelIds::airpods2));
+
     return maxInEar.has_value() && maxInEar.value() &&
            maxPopup.has_value() && !maxPopup.value() &&
            pods2InEar.has_value() && pods2InEar.value() &&
            pods2InCase.has_value() && !pods2InCase.value() &&
-           pods2NotWorn.has_value() && !pods2NotWorn.value();
+           pods2NotWorn.has_value() && !pods2NotWorn.value() &&
+           maxState == std::optional<std::pair<uint8_t, uint8_t>>{{1, 1}} &&
+           pods2Music == std::optional<std::pair<uint8_t, uint8_t>>{{1, 1}} &&
+           pods2InCaseState == std::optional<std::pair<uint8_t, uint8_t>>{{0, 0}} &&
+           pods2IdleState == std::optional<std::pair<uint8_t, uint8_t>>{{1, 0}} &&
+           pods2TwoHostCall == std::optional<std::pair<uint8_t, uint8_t>>{{2, 2}};
 }
 
 bool TestsAapBle::TestAutoSwitchStreamFilter()

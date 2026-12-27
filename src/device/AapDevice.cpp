@@ -112,6 +112,32 @@ namespace MagicPodsCore
         return (std::chrono::steady_clock::now() - _bleLastSeen) <= maxAge;
     }
 
+    void AapDevice::UpdateBleConnectionState(uint8_t hostCount, uint8_t audioState)
+    {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(_blePresenceMutex);
+            changed = (_bleConnStateLastSeen.time_since_epoch().count() == 0) ||
+                      (_bleHostCount != hostCount) || (_bleAudioState != audioState);
+            _bleHostCount = hostCount;
+            _bleAudioState = audioState;
+            _bleConnStateLastSeen = std::chrono::steady_clock::now();
+        }
+        if (changed)
+            Logger::Info("%s: BLE connection state updated: hosts=%u audioState=%u",
+                         GetName().c_str(), static_cast<unsigned>(hostCount), static_cast<unsigned>(audioState));
+    }
+
+    std::optional<std::pair<uint8_t, uint8_t>> AapDevice::GetFreshBleConnectionState(std::chrono::seconds maxAge) const
+    {
+        std::lock_guard<std::mutex> lock(_blePresenceMutex);
+        if (_bleConnStateLastSeen.time_since_epoch().count() == 0)
+            return std::nullopt;
+        if ((std::chrono::steady_clock::now() - _bleConnStateLastSeen) > maxAge)
+            return std::nullopt;
+        return std::make_pair(_bleHostCount, _bleAudioState);
+    }
+
     void AapDevice::SetAutoSwitchYieldEnabled(bool enabled)
     {
         _autoSwitchYieldEnabled.store(enabled);
@@ -161,6 +187,37 @@ namespace MagicPodsCore
             if (warmMultipoint) {
                 Logger::Info("%s: starting warm TiPi multipoint A2DP reclaim", self->GetName().c_str());
             } else {
+                // If AirPods just came out of their case (BLE reports 0 connected hosts), wait briefly
+                // so iPhone/Mac can claim multipoint slot 1 first; otherwise Linux takes slot 1 alone
+                // and iPhone never auto-joins for incoming calls or handoff.
+                if (auto bleState = self->GetFreshBleConnectionState(std::chrono::seconds(15));
+                    bleState.has_value() && bleState->first == 0)
+                {
+                    Logger::Info("%s: AirPods report 0 hosts over BLE (fresh from case); waiting up to 5s for Apple host to claim slot 1",
+                                 self->GetName().c_str());
+                    const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (std::chrono::steady_clock::now() < waitDeadline)
+                    {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        auto cur = self->GetFreshBleConnectionState(std::chrono::seconds(15));
+                        if (!cur.has_value())
+                            break;
+                        if (cur->second >= 2)
+                        {
+                            Logger::Info("%s: aborting cold takeover because Apple host is in a call/ringing (audioState=%u)",
+                                         self->GetName().c_str(), static_cast<unsigned>(cur->second));
+                            finish(false);
+                            return;
+                        }
+                        if (cur->first >= 1)
+                        {
+                            Logger::Info("%s: Apple host claimed slot 1 (BLE hosts=%u); proceeding to join slot 2",
+                                         self->GetName().c_str(), static_cast<unsigned>(cur->first));
+                            break;
+                        }
+                    }
+                }
+
                 // Cold takeover: open L2CAP PSM 0x1001 first (no BR/EDR paging race against BlueZ),
                 // then immediately enable TiPi notifications + claim AAP ownership before bringing up A2DP
                 // so AirPods emit 0x2E immediately and accept A2DP without stalling.

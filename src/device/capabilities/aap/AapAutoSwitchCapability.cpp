@@ -971,6 +971,18 @@ namespace MagicPodsCore
         if (alreadyActiveOnThisHost)
             return;
 
+        // Never steal AirPods from an active phone call or ringing Apple device.
+        if (!isConnected)
+        {
+            if (auto bleState = device.GetFreshBleConnectionState(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
+                bleState.has_value() && bleState->second >= 2)
+            {
+                Logger::Info("%s: skipping autoSwitch while remote Apple device is on a call/ringing (BLE audioState=%u)",
+                             device.GetName().c_str(), static_cast<unsigned>(bleState->second));
+                return;
+            }
+        }
+
         auto mediaController = device.GetMediaController();
         const bool streamStillActive = (streamIndex == MPRIS_SYNTHETIC_STREAM)
             ? (mediaController && mediaController->IsAnyPlayerPlaying())

@@ -53,6 +53,8 @@ namespace MagicPodsCore
 
                     if (auto inEar = AppAnimationCapability::ParseBleInEar(bytes, this->device.GetProductId()); inEar.has_value())
                         this->device.UpdateBleInEar(inEar.value());
+                    if (auto connState = AppAnimationCapability::ParseBleConnectionState(bytes, this->device.GetProductId()); connState.has_value())
+                        this->device.UpdateBleConnectionState(connState->first, connState->second);
 
                     std::optional<bleData> toFire{};
                     {
@@ -373,5 +375,29 @@ namespace MagicPodsCore
         const bool primaryInEar = (utp & 0b0000'0010) != 0;
         const bool secondaryInEar = (utp & 0b0000'1000) != 0;
         return !bothInCase && (primaryInEar || secondaryInEar);
+    }
+
+    std::optional<std::pair<uint8_t, uint8_t>> AppAnimationCapability::ParseBleConnectionState(const std::vector<uint8_t> &buffer, unsigned short model)
+    {
+        if (buffer.size() < 27)
+            return std::nullopt;
+
+        if (buffer[0] != 0x07 || buffer[1] != 0x19)
+            return std::nullopt;
+
+        if (buffer[1] + 2 != buffer.size())
+            return std::nullopt;
+
+        uint16_t leModel = (static_cast<uint16_t>(buffer[4]) << 8) | buffer[3];
+        if (leModel != model || !IsAnimationSupport(model))
+            return std::nullopt;
+
+        const uint8_t statusByte = buffer[10];
+        if (statusByte == 0x00)
+            return std::make_pair(static_cast<uint8_t>(0), static_cast<uint8_t>(0));
+
+        const uint8_t hostCount = static_cast<uint8_t>((statusByte >> 2) & 0x03);
+        const uint8_t audioState = static_cast<uint8_t>(statusByte & 0x03);
+        return std::make_pair(hostCount, audioState);
     }
 }

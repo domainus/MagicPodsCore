@@ -42,6 +42,9 @@ namespace MagicPodsCore
         mutable std::mutex _blePresenceMutex{};
         bool _bleInEar{false};
         std::chrono::steady_clock::time_point _bleLastSeen{};
+        uint8_t _bleHostCount{0};
+        uint8_t _bleAudioState{0};
+        std::chrono::steady_clock::time_point _bleConnStateLastSeen{};
         std::atomic<bool> _hasEstablishedSession{false};
         std::atomic<bool> _autoSwitchYieldEnabled{false};
         std::atomic<bool> _takeoverInProgress{false};
@@ -81,6 +84,8 @@ namespace MagicPodsCore
 
         void UpdateBleInEar(bool inEar);
         bool IsBleInEarFresh(std::chrono::seconds maxAge) const;
+        void UpdateBleConnectionState(uint8_t hostCount, uint8_t audioState);
+        std::optional<std::pair<uint8_t, uint8_t>> GetFreshBleConnectionState(std::chrono::seconds maxAge) const;
         void SetAutoSwitchYieldEnabled(bool enabled);
         void SetHeadTrackingActive(bool active);
         bool IsHeadTrackingActive() const { return _headTrackingActive.load(); }
