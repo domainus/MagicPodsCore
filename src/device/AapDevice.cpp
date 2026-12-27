@@ -54,14 +54,15 @@ namespace MagicPodsCore
     void AapDevice::OnResponseDataReceived(const std::vector<unsigned char> &data)
     {
         _hasEstablishedSession.store(true);
+        _suppressClientRestart.store(false);
         _onResponseDataRecived.FireEvent(data);
     }
 
     bool AapDevice::ShouldRestartClientAfterConnectionLost() const
     {
-        // When auto-switch is enabled and we already had a live AAP session,
-        // a sudden L2CAP 0x1001 drop usually means an iPhone/Mac took over the
-        // AirPods. Yield instead of retrying 0x1001 and fighting Apple.
+        // Do not fight an external Apple takeover or hammer a closed charging case with L2CAP retries.
+        if (_suppressClientRestart.load() || IsBleInCaseFresh(std::chrono::seconds(15)))
+            return false;
         if (_autoSwitchYieldEnabled.load() && _hasEstablishedSession.load())
             return false;
         return true;
@@ -72,10 +73,19 @@ namespace MagicPodsCore
         if (IsLocalDisconnectRequested())
         {
             _hasEstablishedSession.store(false);
+            _suppressClientRestart.store(true);
+            return;
+        }
+        if (IsBleInCaseFresh(std::chrono::seconds(15)))
+        {
+            _hasEstablishedSession.store(false);
+            _suppressClientRestart.store(true);
+            Logger::Info("%s: AirPods placed in charging case (suppressing L2CAP retries)", GetName().c_str());
             return;
         }
         if (_autoSwitchYieldEnabled.load() && _hasEstablishedSession.exchange(false))
         {
+            _suppressClientRestart.store(true);
             Logger::Info("%s: AAP session dropped by remote peer (yielding to external host)", GetName().c_str());
             _onExternalTakeoverEvent.FireEvent(true);
         }
@@ -84,11 +94,16 @@ namespace MagicPodsCore
     void AapDevice::OnDeviceDisconnected(bool wasLocalDisconnect)
     {
         const bool hadSession = _hasEstablishedSession.exchange(false);
-        if (!wasLocalDisconnect && hadSession)
+        _suppressClientRestart.store(false);
+        if (wasLocalDisconnect || !hadSession)
+            return;
+        if (IsBleInCaseFresh(std::chrono::seconds(15)))
         {
-            Logger::Info("%s: Bluetooth link dropped externally (Apple device takeover)", GetName().c_str());
-            _onExternalTakeoverEvent.FireEvent(true);
+            Logger::Info("%s: Bluetooth link closed after AirPods entered charging case", GetName().c_str());
+            return;
         }
+        Logger::Info("%s: Bluetooth link dropped externally (Apple device takeover)", GetName().c_str());
+        _onExternalTakeoverEvent.FireEvent(true);
     }
 
     void AapDevice::UpdateBleInEar(bool inEar)
@@ -110,6 +125,27 @@ namespace MagicPodsCore
         if (!_bleInEar || _bleLastSeen.time_since_epoch().count() == 0)
             return false;
         return (std::chrono::steady_clock::now() - _bleLastSeen) <= maxAge;
+    }
+
+    void AapDevice::UpdateBleInCase(bool inCase)
+    {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(_blePresenceMutex);
+            changed = (_bleInCaseLastSeen.time_since_epoch().count() == 0) || (_bleInCase != inCase);
+            _bleInCase = inCase;
+            _bleInCaseLastSeen = std::chrono::steady_clock::now();
+        }
+        if (changed)
+            Logger::Info("%s: BLE case presence updated: %s", GetName().c_str(), inCase ? "in-case" : "out-of-case");
+    }
+
+    bool AapDevice::IsBleInCaseFresh(std::chrono::seconds maxAge) const
+    {
+        std::lock_guard<std::mutex> lock(_blePresenceMutex);
+        if (!_bleInCase || _bleInCaseLastSeen.time_since_epoch().count() == 0)
+            return false;
+        return (std::chrono::steady_clock::now() - _bleInCaseLastSeen) <= maxAge;
     }
 
     void AapDevice::UpdateBleConnectionState(uint8_t hostCount, uint8_t audioState)

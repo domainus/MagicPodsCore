@@ -74,6 +74,7 @@ namespace MagicPodsCore
         std::set<std::string> _connectedPeers{};
         std::set<std::string> _linuxPeers{};
         std::atomic<bool> _ownsConnection{false};
+        std::atomic<uint8_t> _remoteAudioSourceType{0};
         std::atomic<bool> _systemPowerTransition{false};
         std::unique_ptr<sdbus::IConnection> _systemBus{};
         sdbus::Slot _prepareForSleepSlot{};

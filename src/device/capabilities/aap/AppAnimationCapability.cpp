@@ -53,6 +53,8 @@ namespace MagicPodsCore
 
                     if (auto inEar = AppAnimationCapability::ParseBleInEar(bytes, this->device.GetProductId()); inEar.has_value())
                         this->device.UpdateBleInEar(inEar.value());
+                    if (auto inCase = AppAnimationCapability::ParseBleInCase(bytes, this->device.GetProductId()); inCase.has_value())
+                        this->device.UpdateBleInCase(inCase.value());
                     if (auto connState = AppAnimationCapability::ParseBleConnectionState(bytes, this->device.GetProductId()); connState.has_value())
                         this->device.UpdateBleConnectionState(connState->first, connState->second);
 
@@ -375,6 +377,31 @@ namespace MagicPodsCore
         const bool primaryInEar = (utp & 0b0000'0010) != 0;
         const bool secondaryInEar = (utp & 0b0000'1000) != 0;
         return !bothInCase && (primaryInEar || secondaryInEar);
+    }
+
+    std::optional<bool> AppAnimationCapability::ParseBleInCase(const std::vector<uint8_t> &buffer, unsigned short model)
+    {
+        if (buffer.size() < 27)
+            return std::nullopt;
+
+        if (buffer[0] != 0x07 || buffer[1] != 0x19)
+            return std::nullopt;
+
+        if (buffer[1] + 2 != buffer.size())
+            return std::nullopt;
+
+        uint16_t leModel = (static_cast<uint16_t>(buffer[4]) << 8) | buffer[3];
+        if (leModel != model || !IsAnimationSupport(model))
+            return std::nullopt;
+
+        const auto aapModel = static_cast<AapModelIds>(leModel);
+        if (aapModel == AapModelIds::airpodsmax ||
+            aapModel == AapModelIds::airpodsmax2024 ||
+            aapModel == AapModelIds::airpodsmax2)
+            return false;
+
+        const uint8_t utp = buffer[5];
+        return (utp & 0b0000'0100) != 0;
     }
 
     std::optional<std::pair<uint8_t, uint8_t>> AppAnimationCapability::ParseBleConnectionState(const std::vector<uint8_t> &buffer, unsigned short model)

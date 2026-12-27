@@ -759,9 +759,15 @@ namespace MagicPodsCore
             if (!parsed.has_value())
                 return;
             const auto& [mac, type] = parsed.value();
-            if (type != 0 && !selfMac.empty() && mac != selfMac)
+            if (type == 0 || mac == "00:00:00:00:00:00" || (!selfMac.empty() && mac == selfMac))
             {
-                if (device.IsTakeoverInProgress())
+                _remoteAudioSourceType.store(0);
+                return;
+            }
+            _remoteAudioSourceType.store(type);
+            if (!selfMac.empty() && mac != selfMac)
+            {
+                if (device.IsTakeoverInProgress() && type != 1)
                 {
                     Logger::Info("%s: ignoring initial/stale AudioSource from %s (type=%u) while local takeover is in progress",
                                  device.GetName().c_str(), mac.c_str(), static_cast<unsigned>(type));
@@ -971,9 +977,25 @@ namespace MagicPodsCore
         if (alreadyActiveOnThisHost)
             return;
 
-        // Never steal AirPods from an active phone call or ringing Apple device.
-        if (!isConnected)
+        // Never steal AirPods from an active phone call (warm multipoint AudioSource type=1
+        // or cold BLE audioState>=2), and never page AirPods while they are in their charging case.
+        if (isConnected)
         {
+            if (_remoteAudioSourceType.load() == 1)
+            {
+                Logger::Info("%s: skipping warm autoSwitch while remote peer is on a phone call (AudioSource type=1)",
+                             device.GetName().c_str());
+                return;
+            }
+        }
+        else
+        {
+            if (device.IsBleInCaseFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE))
+            {
+                Logger::Info("%s: skipping cold autoSwitch while AirPods are in charging case (BLE)",
+                             device.GetName().c_str());
+                return;
+            }
             if (auto bleState = device.GetFreshBleConnectionState(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
                 bleState.has_value() && bleState->second >= 2)
             {
@@ -1160,6 +1182,7 @@ namespace MagicPodsCore
                 {
                     ++_tipiInitGeneration;
                     _ownsConnection.store(false);
+                    _remoteAudioSourceType.store(0);
                     {
                         std::lock_guard<std::mutex> lock(_mutex);
                         _connectedPeers.clear();

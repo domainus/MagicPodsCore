@@ -894,6 +894,16 @@ bool TestsAapBle::TestBleInEarDetection()
         StringUtils::HexStringToBytes("0719010f2053a99602000a0185c65a0aff9097826bd7c542e1cc55"),
         static_cast<unsigned short>(AapModelIds::airpods2));
 
+    auto pods2InCaseFlag = AppAnimationCapability::ParseBleInCase(
+        StringUtils::HexStringToBytes("0719010f2075aab7010000fc5e182d7502ec13733292d933061b3c"),
+        static_cast<unsigned short>(AapModelIds::airpods2));
+    auto pods2OutCaseFlag = AppAnimationCapability::ParseBleInCase(
+        StringUtils::HexStringToBytes("0719010f2053a9960200050185c65a0aff9097826bd7c542e1cc55"),
+        static_cast<unsigned short>(AapModelIds::airpods2));
+    auto maxCaseFlag = AppAnimationCapability::ParseBleInCase(
+        StringUtils::HexStringToBytes("0719010a20220580000f45e80d9bb8e51897326a99455bb1cff367"),
+        static_cast<unsigned short>(AapModelIds::airpodsmax));
+
     return maxInEar.has_value() && maxInEar.value() &&
            maxPopup.has_value() && !maxPopup.value() &&
            pods2InEar.has_value() && pods2InEar.value() &&
@@ -903,7 +913,10 @@ bool TestsAapBle::TestBleInEarDetection()
            pods2Music == std::optional<std::pair<uint8_t, uint8_t>>{{1, 1}} &&
            pods2InCaseState == std::optional<std::pair<uint8_t, uint8_t>>{{0, 0}} &&
            pods2IdleState == std::optional<std::pair<uint8_t, uint8_t>>{{1, 0}} &&
-           pods2TwoHostCall == std::optional<std::pair<uint8_t, uint8_t>>{{2, 2}};
+           pods2TwoHostCall == std::optional<std::pair<uint8_t, uint8_t>>{{2, 2}} &&
+           pods2InCaseFlag == std::optional<bool>{true} &&
+           pods2OutCaseFlag == std::optional<bool>{false} &&
+           maxCaseFlag == std::optional<bool>{false};
 }
 
 bool TestsAapBle::TestAutoSwitchStreamFilter()
