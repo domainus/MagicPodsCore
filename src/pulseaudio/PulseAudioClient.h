@@ -91,6 +91,7 @@ namespace MagicPodsCore{
             }
             bool HasActivePlayback() const;
             bool IsTriggerStreamActive(uint32_t index) const;
+            std::string DescribeSinkInput(uint32_t index) const;
             bool HasActiveCaptureForCard(const std::string& cardName);
             static bool IsAutoSwitchTriggerStream(const SinkInputInfo& info);
         private:

@@ -743,9 +743,10 @@ namespace MagicPodsCore
             return false;
 
         const std::string binary = toLower(info.processBinary);
-        // Ignore Steam client UI sound effects (menu clicks, sleep/shutdown chimes).
-        // Actual games run under their own binaries, and Store trailers play via steamwebhelper.
-        if (binary == "steam" || binary == "steamui")
+        // Ignore Steam client / Gamepad UI sound effects (menu clicks, notifications,
+        // boot animations, Decky reload sounds, and sleep/shutdown chimes played via steamwebhelper).
+        // Actual games run under their own binaries (wine/proton/native).
+        if (binary == "steam" || binary == "steamui" || binary == "steamwebhelper")
             return false;
 
         const std::string app = toLower(info.applicationName);
@@ -781,6 +782,16 @@ namespace MagicPodsCore
         std::lock_guard<std::mutex> lock(_sinkInputsMutex);
         auto it = _sinkInputs.find(index);
         return it != _sinkInputs.end() && IsAutoSwitchTriggerStream(it->second);
+    }
+
+    std::string PulseAudioClient::DescribeSinkInput(uint32_t index) const
+    {
+        std::lock_guard<std::mutex> lock(_sinkInputsMutex);
+        auto it = _sinkInputs.find(index);
+        if (it == _sinkInputs.end())
+            return "unknown";
+        const auto& s = it->second;
+        return "app=" + s.applicationName + ", bin=" + s.processBinary + ", media=" + s.mediaName;
     }
 
     bool PulseAudioClient::HasActiveCaptureForCard(const std::string& cardName)

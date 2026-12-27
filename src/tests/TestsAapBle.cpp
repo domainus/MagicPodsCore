@@ -939,11 +939,11 @@ bool TestsAapBle::TestAutoSwitchStreamFilter()
     steamUiChime.applicationName = "Steam";
     steamUiChime.processBinary = "steam";
 
-    SinkInputInfo steamTrailer{};
-    steamTrailer.corked = false;
-    steamTrailer.muted = false;
-    steamTrailer.applicationName = "Steam";
-    steamTrailer.processBinary = "steamwebhelper";
+    SinkInputInfo steamWebHelperUi{};
+    steamWebHelperUi.corked = false;
+    steamWebHelperUi.muted = false;
+    steamWebHelperUi.applicationName = "Chromium input";
+    steamWebHelperUi.processBinary = "steamwebhelper";
 
     SinkInputInfo clientlessFilter = gameStream;
     clientlessFilter.hasClient = false;
@@ -958,7 +958,7 @@ bool TestsAapBle::TestAutoSwitchStreamFilter()
            !PulseAudioClient::IsAutoSwitchTriggerStream(blipIdle) &&
            !PulseAudioClient::IsAutoSwitchTriggerStream(effectOutput) &&
            !PulseAudioClient::IsAutoSwitchTriggerStream(steamUiChime) &&
-           PulseAudioClient::IsAutoSwitchTriggerStream(steamTrailer) &&
+           !PulseAudioClient::IsAutoSwitchTriggerStream(steamWebHelperUi) &&
            !PulseAudioClient::IsAutoSwitchTriggerStream(clientlessFilter);
 }
 

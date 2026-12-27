@@ -994,10 +994,14 @@ namespace MagicPodsCore
             _stateMachine.OnTakeoverStarted();
         }
 
+        const std::string streamDesc = (streamIndex == MPRIS_SYNTHETIC_STREAM)
+            ? std::string("MPRIS")
+            : (audioClient ? audioClient->DescribeSinkInput(streamIndex) : std::string("unknown"));
+
         if (isConnected)
         {
-            Logger::Info("%s: playback stream %u active, reclaiming audio via Apple TiPi Smart Routing",
-                         device.GetName().c_str(), streamIndex);
+            Logger::Info("%s: playback stream %u (%s) active, reclaiming audio via Apple TiPi Smart Routing",
+                         device.GetName().c_str(), streamIndex, streamDesc.c_str());
             CancelIdleOwnershipRelease();
             _ownsConnection.store(true);
             device.SendRawData(BuildOwnsConnectionPacket(true));
@@ -1007,8 +1011,8 @@ namespace MagicPodsCore
         }
         else
         {
-            Logger::Info("%s: playback stream %u active, pulling AirPods via AAP takeover",
-                         device.GetName().c_str(), streamIndex);
+            Logger::Info("%s: playback stream %u (%s) active, pulling AirPods via AAP takeover",
+                         device.GetName().c_str(), streamIndex, streamDesc.c_str());
             CancelIdleOwnershipRelease();
             _ownsConnection.store(true);
         }
