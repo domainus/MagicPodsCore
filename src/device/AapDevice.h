@@ -51,6 +51,7 @@ namespace MagicPodsCore
         std::atomic<bool> _suppressClientRestart{false};
         std::atomic<bool> _autoSwitchYieldEnabled{false};
         std::atomic<bool> _takeoverInProgress{false};
+        std::atomic<bool> _preWarmInProgress{false};
         std::atomic<bool> _headTrackingActive{false};
         void OnResponseDataReceived(const std::vector<unsigned char> &data) override;
         bool ShouldRestartClientAfterConnectionLost() const override;
@@ -97,6 +98,7 @@ namespace MagicPodsCore
         bool HasEstablishedSession() const { return _hasEstablishedSession.load(); }
         bool IsTakeoverInProgress() const override { return _takeoverInProgress.load(); }
         bool TakeOverAsync(std::function<void(bool)> onComplete = {});
+        bool PreWarmMultipointAsync(bool connectA2dp);
         void ReleaseAudioProfileAsync();
 
         void SendData(const AapRequest &setter);

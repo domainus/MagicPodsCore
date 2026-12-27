@@ -89,18 +89,32 @@ namespace MagicPodsCore{
             Event<uint32_t>& GetPlaybackStreamStartedEvent() {
                 return _onPlaybackStreamStartedEvent;
             }
+            Event<bool>& GetOutputAudibleChangedEvent() {
+                return _onOutputAudibleChangedEvent;
+            }
             bool HasActivePlayback() const;
             bool IsTriggerStreamActive(uint32_t index) const;
+            std::optional<SinkInputInfo> GetSinkInputInfo(uint32_t index) const;
+            std::vector<SinkInputInfo> GetActiveTriggerStreams() const;
             std::string DescribeSinkInput(uint32_t index) const;
             bool HasActiveCaptureForCard(const std::string& cardName);
+            void StartOutputPeakMonitor(const std::string& cardName);
+            void StopOutputPeakMonitor();
+            bool IsOutputAudible() const { return _outputAudible.load(); }
             static bool IsAutoSwitchTriggerStream(const SinkInputInfo& info);
         private:
             Event<CardInfo> _onAudioCardPropertyChangedEvent{};
             Event<bool> _onPlaybackActiveChangedEvent{};
             Event<uint32_t> _onPlaybackStreamStartedEvent{};
+            Event<bool> _onOutputAudibleChangedEvent{};
             mutable std::mutex _sinkInputsMutex{};
             std::map<uint32_t, SinkInputInfo> _sinkInputs{};
             bool _playbackActive{false};
+            std::mutex _peakMutex{};
+            std::atomic<bool> _peakStop{true};
+            std::atomic<bool> _outputAudible{false};
+            std::string _peakCardName{};
+            std::thread _peakThread{};
             std::atomic<bool> ready{false};
             std::atomic<bool> stop{false};
             std::thread th;
@@ -108,6 +122,7 @@ namespace MagicPodsCore{
             pa_context* ctx {nullptr};
             void MainLoop();
             void StopLoop();
+            void PeakMonitorLoop(std::string cardName);
             bool WaitReady(std::chrono::milliseconds timeout = std::chrono::seconds(3));
             bool SwitchOutput(const SinkInfo& source, const SinkInfo& destination);
             void UpdateSinkInput(const pa_sink_input_info* info, bool fromSeed = false);

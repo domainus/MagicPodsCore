@@ -25,6 +25,7 @@ namespace MagicPodsCore
         constexpr unsigned char OPCODE_SET_FEATURE_FLAGS = 0x4D;
         constexpr unsigned char CTRL_OWNS_CONNECTION = 0x06;
         constexpr uint32_t MPRIS_SYNTHETIC_STREAM = 0xFFFFFFFFu;
+        constexpr uint32_t PEAK_AUDIBLE_SYNTHETIC_STREAM = 0xFFFFFFFEu;
 
         std::string ToUpperMac(std::string mac)
         {
@@ -110,7 +111,12 @@ namespace MagicPodsCore
 
     void AapAutoSwitchStateMachine::OnExternalTakeover(Clock::time_point now)
     {
-        const auto until = now + EXTERNAL_TAKEOVER_COOLDOWN;
+        ApplyCooldown(EXTERNAL_TAKEOVER_COOLDOWN, now);
+    }
+
+    void AapAutoSwitchStateMachine::ApplyCooldown(std::chrono::seconds duration, Clock::time_point now)
+    {
+        const auto until = now + duration;
         if (!_hasCooldown || until > _cooldownUntil)
         {
             _cooldownUntil = until;
@@ -154,7 +160,8 @@ namespace MagicPodsCore
         bool alreadyActiveOnThisHost,
         bool streamStillActive,
         bool bleInEarFresh,
-        Clock::time_point now) const
+        Clock::time_point now,
+        std::chrono::milliseconds requiredDebounce) const
     {
         if (!settings.enabled || alreadyActiveOnThisHost || _takeoverInFlight)
             return false;
@@ -162,7 +169,7 @@ namespace MagicPodsCore
         if (!_hasPendingStream || !streamStillActive)
             return false;
 
-        if (now - _pendingStartedAt < PLAYBACK_DEBOUNCE)
+        if (now - _pendingStartedAt < requiredDebounce)
             return false;
 
         if (_hasExternalTakeover && _pendingStartedAt < _externalTakeoverAt)
@@ -356,6 +363,11 @@ namespace MagicPodsCore
         const int64_t idleSecs = device.LoadSettingInt("auto_switch_release_on_idle").value_or(0);
         settings.releaseOnIdleSeconds = static_cast<int>(std::clamp<int64_t>(idleSecs, 0, 3600));
         return settings;
+    }
+
+    std::string AapAutoSwitchCapability::LoadExtraPeersCsv() const
+    {
+        return device.LoadSettingString("auto_switch_peers").value_or("");
     }
 
     void AapAutoSwitchCapability::SaveSettings(const AapAutoSwitchSettings& settings)
@@ -621,7 +633,7 @@ namespace MagicPodsCore
         }
     }
 
-    void AapAutoSwitchCapability::HandleRemoteOwnershipYield(const char* reason, bool vacateSlot)
+    void AapAutoSwitchCapability::HandleRemoteOwnershipYield(const char* reason, bool vacateSlot, bool immediateVacate)
     {
         const auto settings = LoadSettings();
         if (!settings.enabled || _systemPowerTransition.load())
@@ -647,9 +659,21 @@ namespace MagicPodsCore
         if (vacateSlot)
         {
             // Another Linux MagicPods host took ownership: vacate this AirPods multipoint ACL slot
-            // after a brief grace window so iPhone/Mac keeps the 2nd H2 multipoint slot.
-            Logger::Info("%s: another Linux MagicPods host took over (%s), vacating multipoint slot for Apple devices",
-                         device.GetName().c_str(), reason);
+            // so iPhone/Mac keeps the 2nd H2 multipoint slot.
+            Logger::Info("%s: another Linux MagicPods host took over (%s), vacating multipoint slot%s",
+                         device.GetName().c_str(), reason, immediateVacate ? " immediately" : " for Apple devices");
+            if (immediateVacate)
+            {
+                if (device.GetConnected())
+                {
+                    try {
+                        device.DisconnectAsync([](const sdbus::Error*) {});
+                    } catch (const sdbus::Error& e) {
+                        Logger::Debug("%s: immediate vacate DisconnectAsync failed: %s", device.GetName().c_str(), e.what());
+                    }
+                }
+                return;
+            }
             std::weak_ptr<Device> weakDevice = device.weak_from_this();
             std::thread([this, weakDevice]() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -762,6 +786,7 @@ namespace MagicPodsCore
             if (type == 0 || mac == "00:00:00:00:00:00" || (!selfMac.empty() && mac == selfMac))
             {
                 _remoteAudioSourceType.store(0);
+                _remotePeerStreaming.store(false);
                 return;
             }
             _remoteAudioSourceType.store(type);
@@ -813,6 +838,20 @@ namespace MagicPodsCore
                 if (printable.find("LinuxPC") != std::string::npos)
                     _linuxPeers.insert(senderMac);
                 isLinuxPeer = _linuxPeers.find(senderMac) != _linuxPeers.end();
+            }
+
+            if (printable.find("hostStreamingState") != std::string::npos)
+            {
+                if (printable.find("YES") != std::string::npos &&
+                    printable.find("Unknown") == std::string::npos &&
+                    printable.find("NA") == std::string::npos)
+                {
+                    _remotePeerStreaming.store(true);
+                }
+                else if (printable.find("NO") != std::string::npos)
+                {
+                    _remotePeerStreaming.store(false);
+                }
             }
 
             if (device.IsTakeoverInProgress())
@@ -931,11 +970,102 @@ namespace MagicPodsCore
         }).detach();
     }
 
-    void AapAutoSwitchCapability::ScheduleEvaluationAfterDebounce(uint64_t generation, uint32_t streamIndex)
+    StreamIntent AapAutoSwitchCapability::ResolveStreamIntent(uint32_t streamIndex) const
+    {
+        if (streamIndex == MPRIS_SYNTHETIC_STREAM)
+            return StreamIntent::High;
+
+        auto audioClient = device.GetAudioClient();
+        if (streamIndex == PEAK_AUDIBLE_SYNTHETIC_STREAM)
+        {
+            if (auto mc = device.GetMediaController(); mc && mc->IsAnyPlayerPlaying())
+                return StreamIntent::High;
+            if (!audioClient)
+                return StreamIntent::Low;
+            StreamIntent best = StreamIntent::Low;
+            const auto streams = audioClient->GetActiveTriggerStreams();
+            if (streams.empty())
+                return StreamIntent::Low;
+            for (const auto& s : streams)
+            {
+                const StreamIntent candidate = AutoSwitchPolicy::ClassifyStreamIntent(s);
+                if (candidate == StreamIntent::High)
+                    return StreamIntent::High;
+                if (candidate == StreamIntent::Normal)
+                    best = StreamIntent::Normal;
+            }
+            return best;
+        }
+
+        if (audioClient)
+        {
+            if (auto info = audioClient->GetSinkInputInfo(streamIndex); info.has_value())
+                return AutoSwitchPolicy::ClassifyStreamIntent(*info);
+        }
+        return StreamIntent::Normal;
+    }
+
+    TakeoverPolicyDecision AapAutoSwitchCapability::EvaluateStreamPolicy(uint32_t streamIndex, bool isConnected) const
+    {
+        TakeoverPolicyContext ctx{};
+        ctx.intent = ResolveStreamIntent(streamIndex);
+        ctx.isConnected = isConnected;
+        ctx.screenLocked = _env && _env->IsScreenLocked();
+        ctx.idleSeconds = _env ? _env->GetSessionIdleSeconds() : std::nullopt;
+        ctx.inCaseFresh = device.IsBleInCaseFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
+
+        const auto bleState = device.GetFreshBleConnectionState(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
+        if (isConnected)
+        {
+            const uint8_t srcType = _remoteAudioSourceType.load();
+            ctx.remoteCallActive = (srcType == 1);
+            ctx.remoteMediaActive = (srcType == 2) || _remotePeerStreaming.load();
+        }
+        else if (bleState.has_value())
+        {
+            ctx.remoteCallActive = (bleState->second >= 2);
+            ctx.remoteMediaActive = (bleState->second == 1);
+        }
+
+        return AutoSwitchPolicy::Evaluate(ctx);
+    }
+
+    void AapAutoSwitchCapability::TriggerStreamEvaluation(uint32_t streamIndex)
+    {
+        if (!LoadSettings().enabled || _systemPowerTransition.load())
+            return;
+
+        const bool isConnected = device.GetConnected();
+        const auto decision = EvaluateStreamPolicy(streamIndex, isConnected);
+        if (!decision.allowed)
+        {
+            Logger::Info("%s: autoSwitch blocked stream %u (intent=%s, reason=%s)",
+                         device.GetName().c_str(),
+                         streamIndex,
+                         AutoSwitchPolicy::StreamIntentToString(ResolveStreamIntent(streamIndex)),
+                         decision.reason);
+            return;
+        }
+
+        CancelIdleRelease();
+        CancelIdleOwnershipRelease();
+        uint64_t gen = 0;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _stateMachine.OnStreamStarted(streamIndex, AapAutoSwitchStateMachine::Clock::now());
+            gen = ++_debounceGeneration;
+        }
+        ScheduleEvaluationAfterDebounce(gen, streamIndex, decision.requiredDebounce);
+    }
+
+    void AapAutoSwitchCapability::ScheduleEvaluationAfterDebounce(
+        uint64_t generation,
+        uint32_t streamIndex,
+        std::chrono::milliseconds debounce)
     {
         std::weak_ptr<Device> weakDevice = device.weak_from_this();
-        std::thread([this, weakDevice, generation, streamIndex]() {
-            std::this_thread::sleep_for(AapAutoSwitchStateMachine::PLAYBACK_DEBOUNCE);
+        std::thread([this, weakDevice, generation, streamIndex, debounce]() {
+            std::this_thread::sleep_for(debounce);
             auto locked = weakDevice.lock();
             if (!locked)
                 return;
@@ -977,44 +1107,34 @@ namespace MagicPodsCore
         if (alreadyActiveOnThisHost)
             return;
 
-        // Never steal AirPods from an active phone call (warm multipoint AudioSource type=1
-        // or cold BLE audioState>=2), and never page AirPods while they are in their charging case.
-        if (isConnected)
+        const auto policyDecision = EvaluateStreamPolicy(streamIndex, isConnected);
+        if (!policyDecision.allowed)
         {
-            if (_remoteAudioSourceType.load() == 1)
-            {
-                Logger::Info("%s: skipping warm autoSwitch while remote peer is on a phone call (AudioSource type=1)",
-                             device.GetName().c_str());
-                return;
-            }
-        }
-        else
-        {
-            if (device.IsBleInCaseFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE))
-            {
-                Logger::Info("%s: skipping cold autoSwitch while AirPods are in charging case (BLE)",
-                             device.GetName().c_str());
-                return;
-            }
-            if (auto bleState = device.GetFreshBleConnectionState(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
-                bleState.has_value() && bleState->second >= 2)
-            {
-                Logger::Info("%s: skipping autoSwitch while remote Apple device is on a call/ringing (BLE audioState=%u)",
-                             device.GetName().c_str(), static_cast<unsigned>(bleState->second));
-                return;
-            }
+            Logger::Info("%s: autoSwitch blocked stream %u after debounce (intent=%s, reason=%s)",
+                         device.GetName().c_str(),
+                         streamIndex,
+                         AutoSwitchPolicy::StreamIntentToString(ResolveStreamIntent(streamIndex)),
+                         policyDecision.reason);
+            return;
         }
 
         auto mediaController = device.GetMediaController();
-        const bool streamStillActive = (streamIndex == MPRIS_SYNTHETIC_STREAM)
-            ? (mediaController && mediaController->IsAnyPlayerPlaying())
-            : (audioClient && audioClient->IsTriggerStreamActive(streamIndex));
+        bool streamStillActive = false;
+        if (streamIndex == MPRIS_SYNTHETIC_STREAM)
+            streamStillActive = mediaController && mediaController->IsAnyPlayerPlaying();
+        else if (streamIndex == PEAK_AUDIBLE_SYNTHETIC_STREAM)
+            streamStillActive = audioClient && audioClient->IsOutputAudible();
+        else
+            streamStillActive = audioClient && audioClient->IsTriggerStreamActive(streamIndex);
+
         const bool bleInEarFresh = device.IsBleInEarFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
         const auto now = AapAutoSwitchStateMachine::Clock::now();
 
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            if (!_stateMachine.ShouldTriggerTakeover(settings, alreadyActiveOnThisHost, streamStillActive, bleInEarFresh, now))
+            if (!_stateMachine.ShouldTriggerTakeover(
+                    settings, alreadyActiveOnThisHost, streamStillActive, bleInEarFresh, now,
+                    policyDecision.requiredDebounce))
             {
                 Logger::Info(
                     "%s: autoSwitch skipped stream %u (active=%s, bleInEarFresh=%s, requireInEarBle=%s)",
@@ -1028,14 +1148,19 @@ namespace MagicPodsCore
             _stateMachine.OnTakeoverStarted();
         }
 
-        const std::string streamDesc = (streamIndex == MPRIS_SYNTHETIC_STREAM)
-            ? std::string("MPRIS")
-            : (audioClient ? audioClient->DescribeSinkInput(streamIndex) : std::string("unknown"));
+        std::string streamDesc;
+        if (streamIndex == MPRIS_SYNTHETIC_STREAM)
+            streamDesc = "MPRIS";
+        else if (streamIndex == PEAK_AUDIBLE_SYNTHETIC_STREAM)
+            streamDesc = "PCM audible resume";
+        else
+            streamDesc = audioClient ? audioClient->DescribeSinkInput(streamIndex) : std::string("unknown");
 
         if (isConnected)
         {
-            Logger::Info("%s: playback stream %u (%s) active, reclaiming audio via Apple TiPi Smart Routing",
-                         device.GetName().c_str(), streamIndex, streamDesc.c_str());
+            Logger::Info("%s: playback stream %u (%s, intent=%s) active, reclaiming audio via Apple TiPi Smart Routing",
+                         device.GetName().c_str(), streamIndex, streamDesc.c_str(),
+                         AutoSwitchPolicy::StreamIntentToString(ResolveStreamIntent(streamIndex)));
             CancelIdleOwnershipRelease();
             _ownsConnection.store(true);
             device.SendRawData(BuildOwnsConnectionPacket(true));
@@ -1045,10 +1170,15 @@ namespace MagicPodsCore
         }
         else
         {
-            Logger::Info("%s: playback stream %u (%s) active, pulling AirPods via AAP takeover",
-                         device.GetName().c_str(), streamIndex, streamDesc.c_str());
+            Logger::Info("%s: playback stream %u (%s, intent=%s) active, pulling AirPods via AAP takeover",
+                         device.GetName().c_str(), streamIndex, streamDesc.c_str(),
+                         AutoSwitchPolicy::StreamIntentToString(ResolveStreamIntent(streamIndex)));
             CancelIdleOwnershipRelease();
             _ownsConnection.store(true);
+            // Notify Linux LAN/NetBird peers immediately so any other Linux host vacates
+            // multipoint slot 2 in <1 ms before BR/EDR paging begins.
+            if (_env)
+                _env->BroadcastPeerTakeover(LoadExtraPeersCsv());
         }
 
         std::weak_ptr<Device> weakDevice = device.weak_from_this();
@@ -1058,8 +1188,12 @@ namespace MagicPodsCore
                 return;
             if (!succeeded && !device.GetConnected())
                 _ownsConnection.store(false);
-            std::lock_guard<std::mutex> lock(_mutex);
-            _stateMachine.OnTakeoverAttemptFinished(succeeded, AapAutoSwitchStateMachine::Clock::now());
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _stateMachine.OnTakeoverAttemptFinished(succeeded, AapAutoSwitchStateMachine::Clock::now());
+            }
+            if (succeeded && _env)
+                _env->ShowSwitchedNotification(device.GetName());
         });
 
         if (!started)
@@ -1067,6 +1201,120 @@ namespace MagicPodsCore
             std::lock_guard<std::mutex> lock(_mutex);
             _stateMachine.OnTakeoverAttemptFinished(false, AapAutoSwitchStateMachine::Clock::now());
         }
+    }
+
+    void AapAutoSwitchCapability::OnScreenLockChanged(bool locked)
+    {
+        if (locked)
+        {
+            ++_debounceGeneration;
+            CancelIdleRelease();
+            CancelIdleOwnershipRelease();
+            if (device.GetConnected() && _ownsConnection.exchange(false))
+            {
+                Logger::Info("%s: screen locked, releasing AAP OwnsConnection=0 to ecosystem",
+                             device.GetName().c_str());
+                NotifyPeersStreamingState(false);
+                device.SendRawData(BuildOwnsConnectionPacket(false));
+            }
+            return;
+        }
+
+        const auto settings = LoadSettings();
+        if (!settings.enabled || _systemPowerTransition.load() ||
+            device.GetConnected() || device.IsTakeoverInProgress())
+        {
+            return;
+        }
+
+        if (!device.IsBleInEarFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE) ||
+            device.IsBleInCaseFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE))
+        {
+            return;
+        }
+
+        if (auto bleState = device.GetFreshBleConnectionState(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
+            bleState.has_value() && bleState->first == 1 && bleState->second < 2)
+        {
+            device.PreWarmMultipointAsync(bleState->second == 0);
+        }
+    }
+
+    void AapAutoSwitchCapability::OnUndoTakeoverRequested()
+    {
+        Logger::Info("%s: user clicked Switch Back undo notification, yielding audio back to ecosystem",
+                     device.GetName().c_str());
+        _ownsConnection.store(false);
+        CancelIdleRelease();
+        CancelIdleOwnershipRelease();
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _stateMachine.ApplyCooldown(std::chrono::seconds(15), AapAutoSwitchStateMachine::Clock::now());
+            ++_debounceGeneration;
+        }
+
+        if (device.GetConnected())
+        {
+            NotifyPeersStreamingState(false);
+            device.SendRawData(BuildOwnsConnectionPacket(false));
+        }
+
+        device.PauseMedia();
+
+        if (auto audioClient = device.GetAudioClient())
+        {
+            if (!audioClient->GetSinkInfoByName("spatialpods_virtual_71").has_value())
+            {
+                const std::string cardName = audioClient->GetNameFromMac(device.GetAddress());
+                if (auto card = audioClient->GetCardInfoByName(cardName); card.has_value())
+                    audioClient->SwitchCardToSpeakers(card.value());
+            }
+        }
+    }
+
+    void AapAutoSwitchCapability::OnUdpPeerTakeover(const std::string&, const std::string&)
+    {
+        if (!LoadSettings().enabled || _systemPowerTransition.load())
+            return;
+        if (!device.GetConnected() && !device.IsTakeoverInProgress())
+            return;
+        HandleRemoteOwnershipYield("UDP peer takeover", true, true);
+    }
+
+    void AapAutoSwitchCapability::OnOutputAudibleChanged(bool audible)
+    {
+        if (!LoadSettings().enabled || _systemPowerTransition.load() || !device.GetConnected())
+            return;
+
+        if (!audible)
+        {
+            if (device.IsTakeoverInProgress())
+                return;
+            if (auto mc = device.GetMediaController(); mc && mc->IsAnyPlayerPlaying())
+                return;
+            if (auto audioClient = device.GetAudioClient())
+            {
+                const std::string cardName = audioClient->GetNameFromMac(device.GetAddress());
+                if (audioClient->HasActiveCaptureForCard(cardName))
+                    return;
+            }
+            if (_ownsConnection.exchange(false))
+            {
+                Logger::Info("%s: output digitally silent for 3s, releasing AAP OwnsConnection=0 (keeping Bluetooth + A2DP warm)",
+                             device.GetName().c_str());
+                NotifyPeersStreamingState(false);
+                device.SendRawData(BuildOwnsConnectionPacket(false));
+            }
+            return;
+        }
+
+        if (_ownsConnection.load() || device.IsTakeoverInProgress())
+        {
+            CancelIdleOwnershipRelease();
+            return;
+        }
+
+        TriggerStreamEvaluation(PEAK_AUDIBLE_SYNTHETIC_STREAM);
     }
 
     AapAutoSwitchCapability::AapAutoSwitchCapability(AapDevice& device)
@@ -1081,17 +1329,7 @@ namespace MagicPodsCore
             _streamStartedEventId = audioClient->GetPlaybackStreamStartedEvent().Subscribe(
                 [this](size_t, uint32_t streamIndex)
                 {
-                    if (_systemPowerTransition.load())
-                        return;
-                    CancelIdleRelease();
-                    CancelIdleOwnershipRelease();
-                    uint64_t gen = 0;
-                    {
-                        std::lock_guard<std::mutex> lock(_mutex);
-                        _stateMachine.OnStreamStarted(streamIndex, AapAutoSwitchStateMachine::Clock::now());
-                        gen = ++_debounceGeneration;
-                    }
-                    ScheduleEvaluationAfterDebounce(gen, streamIndex);
+                    TriggerStreamEvaluation(streamIndex);
                 });
 
             _playbackActiveEventId = audioClient->GetPlaybackActiveChangedEvent().Subscribe(
@@ -1114,6 +1352,12 @@ namespace MagicPodsCore
                         ScheduleIdleReleaseIfNeeded();
                     }
                 });
+
+            _outputAudibleEventId = audioClient->GetOutputAudibleChangedEvent().Subscribe(
+                [this](size_t, bool audible)
+                {
+                    OnOutputAudibleChanged(audible);
+                });
         }
 
         if (auto mediaController = this->device.GetMediaController())
@@ -1121,17 +1365,7 @@ namespace MagicPodsCore
             _mprisStartedEventId = mediaController->GetPlaybackStartedEvent().Subscribe(
                 [this](size_t, bool)
                 {
-                    if (_systemPowerTransition.load())
-                        return;
-                    CancelIdleRelease();
-                    CancelIdleOwnershipRelease();
-                    uint64_t gen = 0;
-                    {
-                        std::lock_guard<std::mutex> lock(_mutex);
-                        _stateMachine.OnStreamStarted(MPRIS_SYNTHETIC_STREAM, AapAutoSwitchStateMachine::Clock::now());
-                        gen = ++_debounceGeneration;
-                    }
-                    ScheduleEvaluationAfterDebounce(gen, MPRIS_SYNTHETIC_STREAM);
+                    TriggerStreamEvaluation(MPRIS_SYNTHETIC_STREAM);
                 });
 
             _mprisStoppedEventId = mediaController->GetPlaybackStoppedEvent().Subscribe(
@@ -1175,6 +1409,13 @@ namespace MagicPodsCore
                         std::lock_guard<std::mutex> lock(_mutex);
                         _stateMachine.OnConnected();
                     }
+                    if (LoadSettings().enabled)
+                    {
+                        if (audioClient)
+                            audioClient->StartOutputPeakMonitor(audioClient->GetNameFromMac(this->device.GetAddress()));
+                        if (_env)
+                            _env->BroadcastPeerHello(LoadExtraPeersCsv());
+                    }
                     ScheduleTipiFeatureFlags();
                     ScheduleIdleReleaseIfNeeded();
                 }
@@ -1183,6 +1424,9 @@ namespace MagicPodsCore
                     ++_tipiInitGeneration;
                     _ownsConnection.store(false);
                     _remoteAudioSourceType.store(0);
+                    _remotePeerStreaming.store(false);
+                    if (auto audioClient = this->device.GetAudioClient())
+                        audioClient->StopOutputPeakMonitor();
                     {
                         std::lock_guard<std::mutex> lock(_mutex);
                         _connectedPeers.clear();
@@ -1202,6 +1446,19 @@ namespace MagicPodsCore
                     ScheduleIdleReleaseIfNeeded();
             });
 
+        AutoSwitchEnvironment::Callbacks envCallbacks{};
+        envCallbacks.onScreenLockChanged = [this](bool locked) { OnScreenLockChanged(locked); };
+        envCallbacks.onUndoRequested = [this]() { OnUndoTakeoverRequested(); };
+        envCallbacks.onPeerTakeover = [this](const std::string& fromMac, const std::string& host) {
+            OnUdpPeerTakeover(fromMac, host);
+        };
+        _env = std::make_unique<AutoSwitchEnvironment>(
+            this->device.GetAddress(),
+            this->device.GetAdapterAddress(),
+            std::move(envCallbacks));
+        if (initialSettings.enabled)
+            _env->BroadcastPeerHello(LoadExtraPeersCsv());
+
         StartSystemPowerWatcher();
 
         // If the AirPods were already connected when magicpodscore started, the
@@ -1213,6 +1470,8 @@ namespace MagicPodsCore
             const bool localActive = (audioClient && audioClient->HasActivePlayback()) ||
                                      this->device.IsTakeoverInProgress();
             _ownsConnection.store(localActive);
+            if (initialSettings.enabled && audioClient)
+                audioClient->StartOutputPeakMonitor(audioClient->GetNameFromMac(this->device.GetAddress()));
             ScheduleTipiFeatureFlags();
             ScheduleIdleReleaseIfNeeded();
         }
@@ -1223,6 +1482,7 @@ namespace MagicPodsCore
         ++_tipiInitGeneration;
         ++_ownershipIdleGeneration;
         ++_idleGeneration;
+        _env.reset();
         if (_systemBus)
         {
             _systemBus->leaveEventLoop();
@@ -1232,10 +1492,13 @@ namespace MagicPodsCore
         }
         if (auto audioClient = device.GetAudioClient())
         {
+            audioClient->StopOutputPeakMonitor();
             if (_streamStartedEventId != 0)
                 audioClient->GetPlaybackStreamStartedEvent().Unsubscribe(_streamStartedEventId);
             if (_playbackActiveEventId != 0)
                 audioClient->GetPlaybackActiveChangedEvent().Unsubscribe(_playbackActiveEventId);
+            if (_outputAudibleEventId != 0)
+                audioClient->GetOutputAudibleChangedEvent().Unsubscribe(_outputAudibleEventId);
         }
         if (auto mediaController = device.GetMediaController())
         {
@@ -1309,7 +1572,20 @@ namespace MagicPodsCore
 
         SaveSettings(settings);
         if (settings.enabled)
+        {
             ScheduleTipiFeatureFlags();
+            if (_env)
+                _env->BroadcastPeerHello(LoadExtraPeersCsv());
+            if (device.GetConnected())
+            {
+                if (auto audioClient = device.GetAudioClient())
+                    audioClient->StartOutputPeakMonitor(audioClient->GetNameFromMac(device.GetAddress()));
+            }
+        }
+        else if (auto audioClient = device.GetAudioClient())
+        {
+            audioClient->StopOutputPeakMonitor();
+        }
         if (settings.enabled && settings.releaseOnIdleSeconds > 0)
             ScheduleIdleReleaseIfNeeded();
         else

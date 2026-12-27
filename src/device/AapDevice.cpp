@@ -357,6 +357,75 @@ namespace MagicPodsCore
         return true;
     }
 
+    bool AapDevice::PreWarmMultipointAsync(bool connectA2dp)
+    {
+        if (GetConnected() || _takeoverInProgress.load() || _client->IsStarted())
+            return false;
+        if (_preWarmInProgress.exchange(true))
+            return false;
+
+        std::weak_ptr<Device> weakBase = weak_from_this();
+        std::thread([weakBase, connectA2dp]() {
+            auto self = std::dynamic_pointer_cast<AapDevice>(weakBase.lock());
+            if (!self)
+                return;
+
+            struct Guard {
+                std::shared_ptr<AapDevice> dev;
+                ~Guard() { dev->_preWarmInProgress.store(false); }
+            } guard{self};
+
+            if (self->GetConnected() || self->_takeoverInProgress.load())
+                return;
+            if (self->IsBleInCaseFresh(std::chrono::seconds(15)))
+                return;
+
+            auto bleState = self->GetFreshBleConnectionState(std::chrono::seconds(15));
+            if (!bleState.has_value() || bleState->first != 1 || bleState->second >= 2)
+                return;
+
+            Logger::Info("%s: pre-warming multipoint slot 2 silently (BLE hosts=1, audioState=%u, connectA2dp=%s)",
+                         self->GetName().c_str(),
+                         static_cast<unsigned>(bleState->second),
+                         connectA2dp ? "true" : "false");
+
+            self->_hasEstablishedSession.store(false);
+            if (!self->TryStartClient())
+            {
+                Logger::Debug("%s: slot-2 pre-warm L2CAP 0x1001 connect failed", self->GetName().c_str());
+                return;
+            }
+
+            self->SendRawData(AapAutoSwitchCapability::BuildTipiFeatureFlagsPacket());
+            self->SendRawData({0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF, 0xFF, 0xFF, 0xFF});
+            self->SendRawData(AapAutoSwitchCapability::BuildOwnsConnectionPacket(false));
+
+            if (connectA2dp && !self->_takeoverInProgress.load())
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (self->_takeoverInProgress.load())
+                    return;
+                try {
+                    self->ConnectProfileAsync(A2DP_SINK_UUID, [name = self->GetName()](const sdbus::Error* err) {
+                        if (err && err->getName() != "org.bluez.Error.AlreadyConnected")
+                            Logger::Debug("%s: pre-warm ConnectProfile(A2DP) finished: %s", name.c_str(), err->what());
+                        else
+                            Logger::Info("%s: multipoint slot 2 pre-warmed (L2CAP + idle A2DP)", name.c_str());
+                    });
+                } catch (const sdbus::Error& e) {
+                    Logger::Debug("%s: pre-warm ConnectProfile(A2DP) threw: %s", self->GetName().c_str(), e.what());
+                }
+            }
+            else
+            {
+                Logger::Info("%s: multipoint slot 2 pre-warmed (L2CAP warm, deferring A2DP while peer plays)",
+                             self->GetName().c_str());
+            }
+        }).detach();
+
+        return true;
+    }
+
     AapDevice::AapDevice(std::shared_ptr<DBusDeviceInfo> deviceInfo,
         std::shared_ptr<PulseAudioClient> audioClient,
         std::shared_ptr<SettingsService> settingsService,

@@ -5,6 +5,7 @@
 #include "TestsAapBle.h"
 #include "device/capabilities/aap/AppAnimationCapability.h"
 #include "device/capabilities/aap/AapAutoSwitchCapability.h"
+#include "device/capabilities/aap/AutoSwitchPolicy.h"
 #include "device/capabilities/aap/AapHighResolutionMicrophoneCapability.h"
 #include "device/capabilities/aap/AapCustomEqCapability.h"
 #include "device/capabilities/aap/AapStemControlCapability.h"
@@ -79,6 +80,8 @@ TestsAapBle::TestsAapBle()
     Test("TestAutoSwitchStreamFilter", TestAutoSwitchStreamFilter());
     Test("TestAutoSwitchStateMachine", TestAutoSwitchStateMachine());
     Test("TestAutoSwitchTipiPackets", TestAutoSwitchTipiPackets());
+    Test("TestAutoSwitchIntentAndPolicy", TestAutoSwitchIntentAndPolicy());
+    Test("TestAutoSwitchPeerSyncPacket", TestAutoSwitchPeerSyncPacket());
 }
 
 bool TestsAapBle::TestMicrophoneWatcherDemux()
@@ -1062,6 +1065,20 @@ bool TestsAapBle::TestAutoSwitchStateMachine()
     if (!sm.ShouldTriggerTakeover(settings, false, true, true, t1 + std::chrono::seconds(24)))
         return false;
 
+    // Dynamic debounce & custom Undo cooldown checks
+    const auto t2 = t1 + std::chrono::seconds(30);
+    sm.OnStreamStarted(105, t2);
+    if (sm.ShouldTriggerTakeover(settings, false, true, true, t2 + std::chrono::milliseconds(400), std::chrono::milliseconds(900)))
+        return false;
+    if (!sm.ShouldTriggerTakeover(settings, false, true, true, t2 + std::chrono::milliseconds(950), std::chrono::milliseconds(900)))
+        return false;
+    sm.ApplyCooldown(std::chrono::seconds(15), t2 + std::chrono::seconds(1));
+    sm.OnStreamStarted(106, t2 + std::chrono::seconds(2));
+    if (sm.ShouldTriggerTakeover(settings, false, true, true, t2 + std::chrono::seconds(10)))
+        return false;
+    if (!sm.ShouldTriggerTakeover(settings, false, true, true, t2 + std::chrono::seconds(17)))
+        return false;
+
     return true;
 }
 
@@ -1125,6 +1142,147 @@ bool TestsAapBle::TestAutoSwitchTipiPackets()
         addDev[12] != static_cast<unsigned char>(addDev.size() - 14) ||
         mediaYes[12] != static_cast<unsigned char>(mediaYes.size() - 14) ||
         mediaNo[12] != static_cast<unsigned char>(mediaNo.size() - 14))
+        return false;
+
+    return true;
+}
+
+bool TestsAapBle::TestAutoSwitchIntentAndPolicy()
+{
+    SinkInputInfo game{};
+    game.mediaRole = "game";
+    game.processBinary = "HollowKnight.x86_64";
+    if (AutoSwitchPolicy::ClassifyStreamIntent(game) != StreamIntent::High)
+        return false;
+
+    SinkInputInfo proton{};
+    proton.processBinary = "/usr/bin/wine64-preloader";
+    if (AutoSwitchPolicy::ClassifyStreamIntent(proton) != StreamIntent::High)
+        return false;
+
+    SinkInputInfo discord{};
+    discord.applicationName = "Vesktop";
+    discord.processBinary = "electron";
+    if (AutoSwitchPolicy::ClassifyStreamIntent(discord) != StreamIntent::High)
+        return false;
+
+    SinkInputInfo t3{};
+    t3.applicationName = "T3 Code";
+    t3.processBinary = "t3code";
+    if (AutoSwitchPolicy::ClassifyStreamIntent(t3) != StreamIntent::Low)
+        return false;
+
+    SinkInputInfo term{};
+    term.processBinary = "kitty";
+    if (AutoSwitchPolicy::ClassifyStreamIntent(term) != StreamIntent::Low)
+        return false;
+
+    SinkInputInfo browser{};
+    browser.applicationName = "Ardia";
+    browser.processBinary = "ardia";
+    if (AutoSwitchPolicy::ClassifyStreamIntent(browser) != StreamIntent::Normal)
+        return false;
+
+    // Screen locked blocks even High intent
+    TakeoverPolicyContext ctx{};
+    ctx.intent = StreamIntent::High;
+    ctx.isConnected = true;
+    ctx.screenLocked = true;
+    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
+        return false;
+
+    // Active remote call blocks everything
+    ctx = {};
+    ctx.intent = StreamIntent::High;
+    ctx.isConnected = true;
+    ctx.remoteCallActive = true;
+    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
+        return false;
+
+    // Charging case blocks cold takeover
+    ctx = {};
+    ctx.intent = StreamIntent::High;
+    ctx.isConnected = false;
+    ctx.inCaseFresh = true;
+    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
+        return false;
+
+    // Away (>45s idle) blocks Normal & Low, allows High
+    ctx = {};
+    ctx.intent = StreamIntent::Normal;
+    ctx.isConnected = true;
+    ctx.idleSeconds = 60;
+    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
+        return false;
+    ctx.intent = StreamIntent::High;
+    if (!AutoSwitchPolicy::Evaluate(ctx).allowed)
+        return false;
+
+    // Remote media active: Low blocked, idle Normal blocked, active Normal gets 900ms, SteamOS (nullopt) Normal gets 900ms, High gets 250ms
+    ctx = {};
+    ctx.isConnected = true;
+    ctx.remoteMediaActive = true;
+    ctx.intent = StreamIntent::Low;
+    ctx.idleSeconds = 1;
+    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
+        return false;
+
+    ctx.intent = StreamIntent::Normal;
+    ctx.idleSeconds = 20;
+    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
+        return false;
+
+    ctx.idleSeconds = 2;
+    auto normalOverRemote = AutoSwitchPolicy::Evaluate(ctx);
+    if (!normalOverRemote.allowed || normalOverRemote.requiredDebounce != AutoSwitchPolicy::REMOTE_MEDIA_NORMAL_DEBOUNCE)
+        return false;
+
+    ctx.idleSeconds = std::nullopt;
+    auto steamOsOverRemote = AutoSwitchPolicy::Evaluate(ctx);
+    if (!steamOsOverRemote.allowed || steamOsOverRemote.requiredDebounce != AutoSwitchPolicy::REMOTE_MEDIA_NORMAL_DEBOUNCE)
+        return false;
+
+    ctx.intent = StreamIntent::High;
+    auto highOverRemote = AutoSwitchPolicy::Evaluate(ctx);
+    if (!highOverRemote.allowed || highOverRemote.requiredDebounce != AutoSwitchPolicy::FAST_DEBOUNCE)
+        return false;
+
+    // Remote idle: Low blocked on cold takeover, allowed with 1200ms on warm when active
+    ctx = {};
+    ctx.intent = StreamIntent::Low;
+    ctx.isConnected = false;
+    ctx.idleSeconds = 1;
+    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
+        return false;
+
+    ctx.isConnected = true;
+    auto warmLow = AutoSwitchPolicy::Evaluate(ctx);
+    if (!warmLow.allowed || warmLow.requiredDebounce != AutoSwitchPolicy::LOW_INTENT_DEBOUNCE)
+        return false;
+
+    return true;
+}
+
+bool TestsAapBle::TestAutoSwitchPeerSyncPacket()
+{
+    PeerSyncPacket in{"takeover", "f8:d3:f0:aa:57:fc", "c8:94:02:15:ef:54", "bazzite"};
+    const std::string raw = AutoSwitchPolicy::SerializePeerSyncPacket(in);
+    const auto out = AutoSwitchPolicy::ParsePeerSyncPacket(raw);
+    if (!out.has_value())
+        return false;
+    if (out->op != "takeover" ||
+        out->airpodsMac != "F8:D3:F0:AA:57:FC" ||
+        out->fromMac != "C8:94:02:15:EF:54" ||
+        out->host != "bazzite")
+    {
+        return false;
+    }
+
+    if (AutoSwitchPolicy::ParsePeerSyncPacket("not json").has_value())
+        return false;
+    if (AutoSwitchPolicy::ParsePeerSyncPacket("{\"v\":2,\"op\":\"takeover\",\"airpods\":\"F8:D3:F0:AA:57:FC\",\"from\":\"C8:94:02:15:EF:54\"}").has_value())
+        return false;
+    if (AutoSwitchPolicy::ParsePeerSyncPacket("{\"v\":1,\"op\":\"takeover\",\"airpods\":\"short\",\"from\":\"C8:94:02:15:EF:54\"}").has_value())
         return false;
 
     return true;

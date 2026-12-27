@@ -51,6 +51,8 @@ namespace MagicPodsCore
         bool TestAutoSwitchStreamFilter();
         bool TestAutoSwitchStateMachine();
         bool TestAutoSwitchTipiPackets();
+        bool TestAutoSwitchIntentAndPolicy();
+        bool TestAutoSwitchPeerSyncPacket();
         void Test(const char *name, bool b);
 
     public:

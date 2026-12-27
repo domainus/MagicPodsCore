@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <pulse/proplist.h>
 #include <thread>
 
@@ -185,6 +186,7 @@ namespace MagicPodsCore
 
     PulseAudioClient::~PulseAudioClient()
     {
+        StopOutputPeakMonitor();
         StopLoop();
     }
 
@@ -782,6 +784,249 @@ namespace MagicPodsCore
         std::lock_guard<std::mutex> lock(_sinkInputsMutex);
         auto it = _sinkInputs.find(index);
         return it != _sinkInputs.end() && IsAutoSwitchTriggerStream(it->second);
+    }
+
+    std::optional<SinkInputInfo> PulseAudioClient::GetSinkInputInfo(uint32_t index) const
+    {
+        std::lock_guard<std::mutex> lock(_sinkInputsMutex);
+        auto it = _sinkInputs.find(index);
+        if (it == _sinkInputs.end())
+            return std::nullopt;
+        return it->second;
+    }
+
+    std::vector<SinkInputInfo> PulseAudioClient::GetActiveTriggerStreams() const
+    {
+        std::lock_guard<std::mutex> lock(_sinkInputsMutex);
+        std::vector<SinkInputInfo> active;
+        for (const auto& [idx, info] : _sinkInputs)
+        {
+            if (IsAutoSwitchTriggerStream(info))
+                active.push_back(info);
+        }
+        return active;
+    }
+
+    void PulseAudioClient::StartOutputPeakMonitor(const std::string& cardName)
+    {
+        if (cardName.empty())
+            return;
+
+        std::lock_guard<std::mutex> lock(_peakMutex);
+        if (!_peakStop.load() && _peakCardName == cardName)
+            return;
+
+        _peakStop.store(true);
+        if (_peakThread.joinable())
+            _peakThread.join();
+
+        _peakCardName = cardName;
+        _peakStop.store(false);
+        _peakThread = std::thread(&PulseAudioClient::PeakMonitorLoop, this, cardName);
+    }
+
+    void PulseAudioClient::StopOutputPeakMonitor()
+    {
+        std::lock_guard<std::mutex> lock(_peakMutex);
+        _peakStop.store(true);
+        if (_peakThread.joinable())
+            _peakThread.join();
+        _peakCardName.clear();
+        _outputAudible.store(false);
+    }
+
+    void PulseAudioClient::PeakMonitorLoop(std::string cardName)
+    {
+        constexpr float AUDIBLE_PEAK_THRESHOLD = 0.0005f; // ~ -66 dBFS
+        constexpr auto SILENCE_HOLD = std::chrono::milliseconds(3000);
+
+        struct PeakState
+        {
+            PulseAudioClient* client{nullptr};
+            bool audible{false};
+            std::chrono::steady_clock::time_point lastAudibleAt{};
+        };
+
+        PeakState state{};
+        state.client = this;
+        state.audible = HasActivePlayback();
+        state.lastAudibleAt = std::chrono::steady_clock::now();
+        _outputAudible.store(state.audible);
+
+        while (!_peakStop.load())
+        {
+            // Find the Bluetooth card's active sink so we attach to its exact .monitor source.
+            std::string monitorSource;
+            if (auto card = GetCardInfoByName(cardName); card.has_value())
+            {
+                for (const auto& sink : GetSinks())
+                {
+                    if (sink.IsOnCard(*card))
+                    {
+                        monitorSource = sink.name + ".monitor";
+                        break;
+                    }
+                }
+            }
+
+            if (monitorSource.empty())
+            {
+                for (int i = 0; i < 10 && !_peakStop.load(); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+
+            pa_mainloop* peakMl = pa_mainloop_new();
+            if (!peakMl)
+                break;
+
+            pa_context* peakCtx = pa_context_new(pa_mainloop_get_api(peakMl), "MagicPodsCore-PeakMonitor");
+            if (!peakCtx || pa_context_connect(peakCtx, nullptr, PA_CONTEXT_NOAUTOSPAWN, nullptr) < 0)
+            {
+                if (peakCtx)
+                    pa_context_unref(peakCtx);
+                pa_mainloop_free(peakMl);
+                for (int i = 0; i < 10 && !_peakStop.load(); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+
+            bool ctxReady = false;
+            const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!_peakStop.load() && std::chrono::steady_clock::now() < readyDeadline)
+            {
+                if (pa_mainloop_iterate(peakMl, 0, nullptr) < 0)
+                    break;
+                const auto st = pa_context_get_state(peakCtx);
+                if (st == PA_CONTEXT_READY)
+                {
+                    ctxReady = true;
+                    break;
+                }
+                if (st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+
+            pa_stream* stream = nullptr;
+            if (ctxReady && !_peakStop.load())
+            {
+                pa_sample_spec spec{};
+                spec.format = PA_SAMPLE_FLOAT32NE;
+                spec.rate = 10; // 10 Hz peak samples
+                spec.channels = 1;
+
+                pa_proplist* props = pa_proplist_new();
+                pa_proplist_sets(props, PA_PROP_APPLICATION_NAME, "MagicPodsCore Peak Monitor");
+                pa_proplist_sets(props, PA_PROP_MEDIA_ROLE, "abstract");
+
+                stream = pa_stream_new_with_proplist(peakCtx, "Output Silence Monitor", &spec, nullptr, props);
+                pa_proplist_free(props);
+
+                if (stream)
+                {
+                    pa_stream_set_read_callback(
+                        stream,
+                        [](pa_stream* s, size_t, void* userdata)
+                        {
+                            auto* st = static_cast<PeakState*>(userdata);
+                            const void* data = nullptr;
+                            size_t nbytes = 0;
+                            while (pa_stream_peek(s, &data, &nbytes) == 0 && nbytes > 0)
+                            {
+                                float maxPeak = 0.0f;
+                                if (data)
+                                {
+                                    const auto* samples = static_cast<const float*>(data);
+                                    const size_t count = nbytes / sizeof(float);
+                                    for (size_t i = 0; i < count; ++i)
+                                    {
+                                        const float v = std::fabs(samples[i]);
+                                        if (v > maxPeak)
+                                            maxPeak = v;
+                                    }
+                                }
+                                pa_stream_drop(s);
+
+                                if (maxPeak > AUDIBLE_PEAK_THRESHOLD)
+                                {
+                                    st->lastAudibleAt = std::chrono::steady_clock::now();
+                                    if (!st->audible)
+                                    {
+                                        st->audible = true;
+                                        st->client->_outputAudible.store(true);
+                                        st->client->_onOutputAudibleChangedEvent.FireEvent(true);
+                                    }
+                                }
+                            }
+                        },
+                        &state);
+
+                    pa_buffer_attr attr{};
+                    attr.maxlength = static_cast<uint32_t>(-1);
+                    attr.fragsize = sizeof(float);
+
+                    const auto flags = static_cast<pa_stream_flags_t>(
+                        PA_STREAM_PEAK_DETECT |
+                        PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND |
+                        PA_STREAM_ADJUST_LATENCY |
+                        PA_STREAM_DONT_MOVE);
+
+                    if (pa_stream_connect_record(stream, monitorSource.c_str(), &attr, flags) == 0)
+                    {
+                        Logger::Info("PulseAudioClient: output digital-silence monitor attached to %s",
+                                     monitorSource.c_str());
+                        while (!_peakStop.load())
+                        {
+                            int dispatched = 0;
+                            while (!_peakStop.load())
+                            {
+                                dispatched = pa_mainloop_iterate(peakMl, 0, nullptr);
+                                if (dispatched <= 0)
+                                    break;
+                            }
+                            if (dispatched < 0)
+                                break;
+
+                            const auto ctxState = pa_context_get_state(peakCtx);
+                            const auto stState = pa_stream_get_state(stream);
+                            if (ctxState == PA_CONTEXT_FAILED || ctxState == PA_CONTEXT_TERMINATED ||
+                                stState == PA_STREAM_FAILED || stState == PA_STREAM_TERMINATED)
+                            {
+                                break;
+                            }
+
+                            if (state.audible &&
+                                (std::chrono::steady_clock::now() - state.lastAudibleAt) >= SILENCE_HOLD)
+                            {
+                                state.audible = false;
+                                _outputAudible.store(false);
+                                _onOutputAudibleChangedEvent.FireEvent(false);
+                            }
+
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        }
+                    }
+                    else
+                    {
+                        Logger::Debug("PulseAudioClient: failed to attach peak monitor to %s",
+                                      monitorSource.c_str());
+                    }
+
+                    pa_stream_set_read_callback(stream, nullptr, nullptr);
+                    pa_stream_disconnect(stream);
+                    pa_stream_unref(stream);
+                }
+            }
+
+            pa_context_disconnect(peakCtx);
+            pa_context_unref(peakCtx);
+            pa_mainloop_free(peakMl);
+
+            // Brief pause before retrying if the sink was recreated (e.g. profile change).
+            for (int i = 0; i < 10 && !_peakStop.load(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
     }
 
     std::string PulseAudioClient::DescribeSinkInput(uint32_t index) const

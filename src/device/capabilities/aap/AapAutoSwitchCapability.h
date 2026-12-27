@@ -5,10 +5,13 @@
 #pragma once
 
 #include "AapCapability.h"
+#include "AutoSwitchEnvironment.h"
+#include "AutoSwitchPolicy.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -54,6 +57,7 @@ namespace MagicPodsCore
     public:
         void OnStreamStarted(uint32_t streamIndex, Clock::time_point now);
         void OnExternalTakeover(Clock::time_point now);
+        void ApplyCooldown(std::chrono::seconds duration, Clock::time_point now);
         void OnTakeoverStarted();
         void OnTakeoverAttemptFinished(bool succeeded, Clock::time_point now);
         void OnConnected();
@@ -63,7 +67,8 @@ namespace MagicPodsCore
             bool alreadyActiveOnThisHost,
             bool streamStillActive,
             bool bleInEarFresh,
-            Clock::time_point now) const;
+            Clock::time_point now,
+            std::chrono::milliseconds requiredDebounce = PLAYBACK_DEBOUNCE) const;
     };
 
     class AapAutoSwitchCapability : public AapCapability
@@ -75,16 +80,19 @@ namespace MagicPodsCore
         std::set<std::string> _linuxPeers{};
         std::atomic<bool> _ownsConnection{false};
         std::atomic<uint8_t> _remoteAudioSourceType{0};
+        std::atomic<bool> _remotePeerStreaming{false};
         std::atomic<bool> _systemPowerTransition{false};
         std::unique_ptr<sdbus::IConnection> _systemBus{};
         sdbus::Slot _prepareForSleepSlot{};
         sdbus::Slot _prepareForShutdownSlot{};
+        std::unique_ptr<AutoSwitchEnvironment> _env{};
         std::atomic<uint64_t> _debounceGeneration{0};
         std::atomic<uint64_t> _idleGeneration{0};
         std::atomic<uint64_t> _ownershipIdleGeneration{0};
         std::atomic<uint64_t> _tipiInitGeneration{0};
         size_t _streamStartedEventId{0};
         size_t _playbackActiveEventId{0};
+        size_t _outputAudibleEventId{0};
         size_t _mprisStartedEventId{0};
         size_t _mprisStoppedEventId{0};
         size_t _externalTakeoverEventId{0};
@@ -92,8 +100,15 @@ namespace MagicPodsCore
         size_t _headTrackingEventId{0};
 
         AapAutoSwitchSettings LoadSettings() const;
+        std::string LoadExtraPeersCsv() const;
         void SaveSettings(const AapAutoSwitchSettings& settings);
-        void ScheduleEvaluationAfterDebounce(uint64_t generation, uint32_t streamIndex);
+        StreamIntent ResolveStreamIntent(uint32_t streamIndex) const;
+        TakeoverPolicyDecision EvaluateStreamPolicy(uint32_t streamIndex, bool isConnected) const;
+        void TriggerStreamEvaluation(uint32_t streamIndex);
+        void ScheduleEvaluationAfterDebounce(
+            uint64_t generation,
+            uint32_t streamIndex,
+            std::chrono::milliseconds debounce);
         void EvaluateTakeover(uint32_t streamIndex);
         void ScheduleIdleReleaseIfNeeded();
         void CancelIdleRelease();
@@ -103,9 +118,13 @@ namespace MagicPodsCore
         void NotifyPeersStreamingState(bool streaming);
         void SendTipiShowUiToPeers();
         void SendTipiHijackToPeers();
-        void HandleRemoteOwnershipYield(const char* reason, bool vacateSlot = false);
+        void HandleRemoteOwnershipYield(const char* reason, bool vacateSlot = false, bool immediateVacate = false);
         void StartSystemPowerWatcher();
         void OnSystemPowerTransition(bool entering, const char* kind);
+        void OnScreenLockChanged(bool locked);
+        void OnUndoTakeoverRequested();
+        void OnUdpPeerTakeover(const std::string& fromMac, const std::string& host);
+        void OnOutputAudibleChanged(bool audible);
 
     protected:
         nlohmann::json CreateJsonBody() override;
