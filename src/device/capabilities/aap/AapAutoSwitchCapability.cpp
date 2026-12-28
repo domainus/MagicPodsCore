@@ -1319,7 +1319,7 @@ namespace MagicPodsCore
 
         if (!audible)
         {
-            if (device.IsTakeoverInProgress())
+            if (device.IsTakeoverInProgress() || device.IsHeadTrackingActive())
                 return;
             if (auto mc = device.GetMediaController(); mc && mc->IsAnyPlayerPlaying())
                 return;
@@ -1331,7 +1331,7 @@ namespace MagicPodsCore
             }
             if (_ownsConnection.exchange(false))
             {
-                Logger::Info("%s: output digitally silent for 3s, releasing AAP OwnsConnection=0 (keeping Bluetooth + A2DP warm)",
+                Logger::Info("%s: output digitally silent for 12s, releasing AAP OwnsConnection=0 (keeping Bluetooth + A2DP warm)",
                              device.GetName().c_str());
                 NotifyPeersStreamingState(false);
                 device.SendRawData(BuildOwnsConnectionPacket(false));
@@ -1343,6 +1343,40 @@ namespace MagicPodsCore
         {
             CancelIdleOwnershipRelease();
             return;
+        }
+
+        // If no remote peer took audio ownership while we were silent and this host is still
+        // routed to AirPods, restore OwnsConnection=1 immediately without debounce or A2DP renegotiation.
+        if (_remoteAudioSourceType.load() == 0 && !_remotePeerStreaming.load())
+        {
+            if (auto audioClient = device.GetAudioClient())
+            {
+                const auto defaultSink = audioClient->GetDefaultSinkName();
+                bool routedHere = defaultSink.has_value() && (*defaultSink == "spatialpods_virtual_71");
+                if (!routedHere && defaultSink.has_value())
+                {
+                    const std::string cardName = audioClient->GetNameFromMac(device.GetAddress());
+                    if (auto card = audioClient->GetCardInfoByName(cardName); card.has_value())
+                    {
+                        if (auto sink = audioClient->GetSinkInfoByName(*defaultSink);
+                            sink.has_value() && sink->IsOnCard(*card))
+                        {
+                            routedHere = true;
+                        }
+                    }
+                }
+                if (routedHere && !(_env && _env->IsScreenLocked()))
+                {
+                    CancelIdleRelease();
+                    CancelIdleOwnershipRelease();
+                    _ownsConnection.store(true);
+                    Logger::Info("%s: output audible again after silence release, restoring AAP OwnsConnection=1 immediately",
+                                 device.GetName().c_str());
+                    device.SendRawData(BuildOwnsConnectionPacket(true));
+                    NotifyPeersStreamingState(true);
+                    return;
+                }
+            }
         }
 
         TriggerStreamEvaluation(PEAK_AUDIBLE_SYNTHETIC_STREAM);

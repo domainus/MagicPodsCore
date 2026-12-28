@@ -967,7 +967,7 @@ namespace MagicPodsCore
     void PulseAudioClient::PeakMonitorLoop(std::string cardName)
     {
         constexpr float AUDIBLE_PEAK_THRESHOLD = 0.0005f; // ~ -66 dBFS
-        constexpr auto SILENCE_HOLD = std::chrono::milliseconds(3000);
+        constexpr auto SILENCE_HOLD = std::chrono::milliseconds(12000);
 
         struct PeakState
         {
