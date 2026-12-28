@@ -35,6 +35,7 @@ namespace MagicPodsCore
         {
             std::function<void(bool locked)> onScreenLockChanged{};
             std::function<void()> onUndoRequested{};
+            std::function<void(const std::string& fromMac, const std::string& host)> onPeerDiscovered{};
             std::function<void(const std::string& fromMac, const std::string& host)> onPeerTakeover{};
         };
 
@@ -99,6 +100,7 @@ namespace MagicPodsCore
         void StopUdpPeerSync();
         void UdpReceiveLoop();
         void SendUdpPacket(const std::string& payload, const std::string& extraPeersCsv);
+        void SendUdpUnicast(const std::string& payload, const std::string& targetIp);
         std::vector<std::string> CollectBroadcastTargets() const;
     };
 }

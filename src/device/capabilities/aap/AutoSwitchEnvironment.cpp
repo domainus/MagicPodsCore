@@ -569,12 +569,16 @@ namespace MagicPodsCore
                 continue;
 
             char ipStr[INET_ADDRSTRLEN]{};
+            bool newlyKnownIp = false;
             if (::inet_ntop(AF_INET, &sender.sin_addr, ipStr, sizeof(ipStr)) != nullptr)
             {
                 std::lock_guard<std::mutex> lock(_peersMutex);
                 if (_knownPeerIps.size() < 16)
-                    _knownPeerIps.insert(ipStr);
+                    newlyKnownIp = _knownPeerIps.insert(ipStr).second;
             }
+
+            if (_callbacks.onPeerDiscovered)
+                _callbacks.onPeerDiscovered(pkt->fromMac, pkt->host);
 
             if (pkt->op == "takeover")
             {
@@ -597,8 +601,14 @@ namespace MagicPodsCore
             }
             else if (pkt->op == "hello")
             {
-                Logger::Debug("AutoSwitch: discovered Linux peer %s (%s) at %s",
-                              pkt->host.c_str(), pkt->fromMac.c_str(), ipStr);
+                Logger::Info("AutoSwitch: discovered Linux peer %s (%s) at %s",
+                             pkt->host.c_str(), pkt->fromMac.c_str(), ipStr);
+                if (newlyKnownIp && ipStr[0] != '\0' && _airpodsMac.size() == 17 && _selfAdapterMac.size() == 17)
+                {
+                    const std::string reply = AutoSwitchPolicy::SerializePeerSyncPacket(
+                        {"hello", _airpodsMac, _selfAdapterMac, _hostName});
+                    SendUdpUnicast(reply, ipStr);
+                }
             }
         }
     }
@@ -656,31 +666,37 @@ namespace MagicPodsCore
         }
 
         for (const auto& target : targets)
+            SendUdpUnicast(payload, target);
+    }
+
+    void AutoSwitchEnvironment::SendUdpUnicast(const std::string& payload, const std::string& target)
+    {
+        if (_udpSock < 0 || payload.empty() || target.empty())
+            return;
+
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(PEER_SYNC_PORT);
+
+        if (::inet_pton(AF_INET, target.c_str(), &dst.sin_addr) != 1)
         {
-            sockaddr_in dst{};
-            dst.sin_family = AF_INET;
-            dst.sin_port = htons(PEER_SYNC_PORT);
-
-            if (::inet_pton(AF_INET, target.c_str(), &dst.sin_addr) != 1)
+            addrinfo hints{};
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_DGRAM;
+            addrinfo* res = nullptr;
+            if (::getaddrinfo(target.c_str(), nullptr, &hints, &res) == 0 && res != nullptr)
             {
-                addrinfo hints{};
-                hints.ai_family = AF_INET;
-                hints.ai_socktype = SOCK_DGRAM;
-                addrinfo* res = nullptr;
-                if (::getaddrinfo(target.c_str(), nullptr, &hints, &res) == 0 && res != nullptr)
-                {
-                    dst.sin_addr = reinterpret_cast<const sockaddr_in*>(res->ai_addr)->sin_addr;
-                    ::freeaddrinfo(res);
-                }
-                else
-                {
-                    continue;
-                }
+                dst.sin_addr = reinterpret_cast<const sockaddr_in*>(res->ai_addr)->sin_addr;
+                ::freeaddrinfo(res);
             }
-
-            ::sendto(_udpSock, payload.data(), payload.size(), MSG_DONTWAIT,
-                     reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            else
+            {
+                return;
+            }
         }
+
+        ::sendto(_udpSock, payload.data(), payload.size(), MSG_DONTWAIT,
+                 reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
     }
 
     void AutoSwitchEnvironment::BroadcastPeerHello(const std::string& extraPeersCsv)

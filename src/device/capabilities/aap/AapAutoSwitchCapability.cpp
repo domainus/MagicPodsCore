@@ -715,6 +715,7 @@ namespace MagicPodsCore
         if (opcode == OPCODE_CONNECTED_DEVICES)
         {
             const auto macs = ParseConnectedDevicesPacket(data);
+            bool activeLinuxPeerOwns = false;
             if (data.size() >= 9)
             {
                 const size_t count = static_cast<size_t>(data[8]);
@@ -724,15 +725,33 @@ namespace MagicPodsCore
                 {
                     if (!summary.empty())
                         summary += ", ";
+                    const std::string peerMac = FormatMacBytes(data.data() + offset, false);
+                    const unsigned info1 = static_cast<unsigned>(data[offset + 6]);
+                    const unsigned info2 = static_cast<unsigned>(data[offset + 7]);
                     char entry[32]{};
                     std::snprintf(entry, sizeof(entry), "%s(%02X/%02X)",
-                                  FormatMacBytes(data.data() + offset, false).c_str(),
-                                  static_cast<unsigned>(data[offset + 6]),
-                                  static_cast<unsigned>(data[offset + 7]));
+                                  peerMac.c_str(), info1, info2);
                     summary += entry;
+                    if (!selfMac.empty() && peerMac != selfMac && (info2 & 0x02u) != 0)
+                    {
+                        std::lock_guard<std::mutex> lock(_mutex);
+                        if (_linuxPeers.find(peerMac) != _linuxPeers.end())
+                            activeLinuxPeerOwns = true;
+                    }
                 }
                 Logger::Info("%s: TiPi ConnectedDevices (count=%zu): %s",
                              device.GetName().c_str(), count, summary.c_str());
+            }
+            if (activeLinuxPeerOwns && !_ownsConnection.load() && !device.IsTakeoverInProgress())
+            {
+                const bool localActive =
+                    (device.GetAudioClient() && device.GetAudioClient()->HasActivePlayback()) ||
+                    (device.GetMediaController() && device.GetMediaController()->IsAnyPlayerPlaying());
+                if (!localActive)
+                {
+                    HandleRemoteOwnershipYield("TiPi Linux peer owns connection", true, true);
+                    return;
+                }
             }
             std::vector<std::string> newlyAdded;
             {
@@ -806,7 +825,7 @@ namespace MagicPodsCore
                 Logger::Info("%s: peer %s became active audio source (type=%u, linuxPeer=%s)",
                              device.GetName().c_str(), mac.c_str(), static_cast<unsigned>(type),
                              isLinuxPeer ? "true" : "false");
-                HandleRemoteOwnershipYield("TiPi AudioSource", isLinuxPeer);
+                HandleRemoteOwnershipYield("TiPi AudioSource", isLinuxPeer, isLinuxPeer);
             }
             return;
         }
@@ -1442,7 +1461,6 @@ namespace MagicPodsCore
                     {
                         std::lock_guard<std::mutex> lock(_mutex);
                         _connectedPeers.clear();
-                        _linuxPeers.clear();
                     }
                     CancelIdleRelease();
                     CancelIdleOwnershipRelease();
@@ -1461,6 +1479,13 @@ namespace MagicPodsCore
         AutoSwitchEnvironment::Callbacks envCallbacks{};
         envCallbacks.onScreenLockChanged = [this](bool locked) { OnScreenLockChanged(locked); };
         envCallbacks.onUndoRequested = [this]() { OnUndoTakeoverRequested(); };
+        envCallbacks.onPeerDiscovered = [this](const std::string& fromMac, const std::string&) {
+            if (fromMac.size() == 17)
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _linuxPeers.insert(ToUpperMac(fromMac));
+            }
+        };
         envCallbacks.onPeerTakeover = [this](const std::string& fromMac, const std::string& host) {
             OnUdpPeerTakeover(fromMac, host);
         };

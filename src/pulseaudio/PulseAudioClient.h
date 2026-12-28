@@ -126,6 +126,7 @@ namespace MagicPodsCore{
             void StopLoop();
             void PeakMonitorLoop(std::string cardName);
             bool WaitReady(std::chrono::milliseconds timeout = std::chrono::seconds(3));
+            bool MoveSinkInputsInternal(uint32_t sourceSinkIndex, uint32_t destinationSinkIndex, bool destinationIsBluetooth);
             bool SwitchOutput(const SinkInfo& source, const SinkInfo& destination);
             void UpdateSinkInput(const pa_sink_input_info* info, bool fromSeed = false);
             void RemoveSinkInput(uint32_t index);

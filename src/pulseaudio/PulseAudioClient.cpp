@@ -473,6 +473,11 @@ namespace MagicPodsCore
 
     bool PulseAudioClient::MoveSinkInputs(uint32_t sourceSinkIndex, uint32_t destinationSinkIndex)
     {
+        return MoveSinkInputsInternal(sourceSinkIndex, destinationSinkIndex, false);
+    }
+
+    bool PulseAudioClient::MoveSinkInputsInternal(uint32_t sourceSinkIndex, uint32_t destinationSinkIndex, bool destinationIsBluetooth)
+    {
         TemporaryPulseConnection connection{};
         if (!connection.Connect("MagicPodsCore-SinkInputMover"))
             return false;
@@ -480,8 +485,9 @@ namespace MagicPodsCore
         struct CallbackData
         {
             uint32_t SourceSinkIndex;
+            bool DestinationIsBluetooth;
             std::vector<uint32_t> SinkInputIndexes{};
-        } callbackData{sourceSinkIndex};
+        } callbackData{sourceSinkIndex, destinationIsBluetooth};
 
         auto listOperation = pa_context_get_sink_input_info_list(
             connection.Context,
@@ -494,8 +500,7 @@ namespace MagicPodsCore
                 if (info->sink != data.SourceSinkIndex)
                     return;
 
-                // Never drag internal PipeWire filter-chain outputs (no PA client),
-                // SpatialPods' output, or Blip's idle ALSA streams onto AirPods.
+                // Never drag internal PipeWire filter-chain outputs (no PA client) or SpatialPods' output.
                 if (info->client == PA_INVALID_INDEX)
                     return;
                 if (info->proplist)
@@ -504,11 +509,17 @@ namespace MagicPodsCore
                     const char* app = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_NAME);
                     if (node && (std::string_view{node} == "spatialpods_output" ||
                                  std::string_view{node}.rfind("effect_output.", 0) == 0 ||
-                                 std::string_view{node} == "alsa_playback.blip" ||
                                  std::string_view{node} == "pods_a2dp_keepalive"))
                         return;
-                    if (app && std::string_view{app}.find("[blip]") != std::string_view::npos)
-                        return;
+                    if (data.DestinationIsBluetooth)
+                    {
+                        // Do not drag Blip's permanently-uncorked ALSA streams onto Bluetooth,
+                        // but DO allow moving them off Bluetooth back to desktop audio.
+                        if (node && std::string_view{node} == "alsa_playback.blip")
+                            return;
+                        if (app && std::string_view{app}.find("[blip]") != std::string_view::npos)
+                            return;
+                    }
                 }
 
                 data.SinkInputIndexes.push_back(info->index);
@@ -550,7 +561,8 @@ namespace MagicPodsCore
             return false;
         }
 
-        if (!MoveSinkInputs(source.index, destination.index))
+        const bool destIsBt = destination.name.rfind("bluez_output.", 0) == 0;
+        if (!MoveSinkInputsInternal(source.index, destination.index, destIsBt))
             Logger::Warn("Failed to move some audio streams to: %s", destination.name.c_str());
 
         Logger::Info("Audio output switched to: %s", destination.name.c_str());
@@ -570,11 +582,29 @@ namespace MagicPodsCore
         if (!currentSink->IsOnCard(card))
             return true;
 
-        for (const auto& sink : GetSinks())
+        const auto sinks = GetSinks();
+        for (const auto& sink : sinks)
         {
             if (!sink.IsOnCard(card) && IsSpeaker(sink))
                 return SwitchOutput(currentSink.value(), sink);
         }
+
+        // Desktop PCs often use SPDIF (iec958), USB DACs, or HDMI instead of a "speaker" port.
+        // Prefer non-HDMI ALSA sinks first, then any ALSA sink, never another Bluetooth/virtual sink.
+        const SinkInfo* fallbackAlsa = nullptr;
+        for (const auto& sink : sinks)
+        {
+            if (sink.IsOnCard(card))
+                continue;
+            if (sink.name.rfind("alsa_output.", 0) != 0)
+                continue;
+            if (sink.name.find("hdmi") == std::string::npos)
+                return SwitchOutput(currentSink.value(), sink);
+            if (!fallbackAlsa)
+                fallbackAlsa = &sink;
+        }
+        if (fallbackAlsa)
+            return SwitchOutput(currentSink.value(), *fallbackAlsa);
 
         Logger::Warn("Failed to find speakers audio output");
         return false;
