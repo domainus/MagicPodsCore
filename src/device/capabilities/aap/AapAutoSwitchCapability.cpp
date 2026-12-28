@@ -1170,6 +1170,18 @@ namespace MagicPodsCore
         }
         else
         {
+            // Before cold-stealing AirPods from another device, verify the local default sink
+            // is actually emitting non-zero PCM so silent background streams (e.g. Wine helpers)
+            // cannot hijack active audio on another host.
+            if (streamIndex != MPRIS_SYNTHETIC_STREAM && audioClient &&
+                !audioClient->ProbeDefaultSinkAudible(std::chrono::milliseconds(200)))
+            {
+                Logger::Info("%s: skipping cold autoSwitch for stream %u (%s): default sink is digitally silent",
+                             device.GetName().c_str(), streamIndex, streamDesc.c_str());
+                std::lock_guard<std::mutex> lock(_mutex);
+                _stateMachine.OnConnected();
+                return;
+            }
             Logger::Info("%s: playback stream %u (%s, intent=%s) active, pulling AirPods via AAP takeover",
                          device.GetName().c_str(), streamIndex, streamDesc.c_str(),
                          AutoSwitchPolicy::StreamIntentToString(ResolveStreamIntent(streamIndex)));

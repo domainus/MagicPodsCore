@@ -12,13 +12,16 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <sstream>
+#include <string_view>
 
 namespace MagicPodsCore
 {
@@ -47,6 +50,44 @@ namespace MagicPodsCore
             s.erase(std::find_if(s.rbegin(), s.rend(), notSpace).base(), s.end());
             return s;
         }
+
+        void AppendWaylandString(std::vector<uint32_t>& words, std::string_view s)
+        {
+            const uint32_t lenWithNull = static_cast<uint32_t>(s.size() + 1);
+            words.push_back(lenWithNull);
+            const size_t wordCount = (lenWithNull + 3u) / 4u;
+            std::vector<uint8_t> bytes(wordCount * 4u, 0);
+            if (!s.empty())
+                std::memcpy(bytes.data(), s.data(), s.size());
+            for (size_t i = 0; i < wordCount; ++i)
+            {
+                uint32_t w = 0;
+                std::memcpy(&w, bytes.data() + i * 4u, sizeof(uint32_t));
+                words.push_back(w);
+            }
+        }
+
+        bool SendWaylandMessage(int fd, uint32_t objId, uint16_t opcode, const std::vector<uint32_t>& payloadWords)
+        {
+            const uint32_t totalBytes = static_cast<uint32_t>(8u + payloadWords.size() * 4u);
+            std::vector<uint32_t> frame;
+            frame.reserve(2u + payloadWords.size());
+            frame.push_back(objId);
+            frame.push_back((totalBytes << 16) | static_cast<uint32_t>(opcode));
+            frame.insert(frame.end(), payloadWords.begin(), payloadWords.end());
+
+            const auto* ptr = reinterpret_cast<const uint8_t*>(frame.data());
+            size_t remaining = frame.size() * sizeof(uint32_t);
+            while (remaining > 0)
+            {
+                const ssize_t sent = ::send(fd, ptr, remaining, MSG_NOSIGNAL);
+                if (sent <= 0)
+                    return false;
+                ptr += sent;
+                remaining -= static_cast<size_t>(sent);
+            }
+            return true;
+        }
     }
 
     std::string AutoSwitchEnvironment::GetLocalHostName()
@@ -72,12 +113,14 @@ namespace MagicPodsCore
           _callbacks(std::move(callbacks))
     {
         StartSessionWatchers();
+        StartWaylandIdleWatcher();
         StartUdpPeerSync();
     }
 
     AutoSwitchEnvironment::~AutoSwitchEnvironment()
     {
         StopUdpPeerSync();
+        StopWaylandIdleWatcher();
         if (_watchBus)
         {
             _watchBus->leaveEventLoop();
@@ -185,7 +228,17 @@ namespace MagicPodsCore
 
     std::optional<uint32_t> AutoSwitchEnvironment::GetSessionIdleSeconds()
     {
-        if (!_screenSaverAvailable.load())
+        if (_waylandIdleReady.load())
+        {
+            std::lock_guard<std::mutex> lock(_waylandIdleMutex);
+            if (!_waylandIsIdle)
+                return 0u;
+            const auto elapsed = std::chrono::steady_clock::now() - _waylandIdleSince;
+            const auto secs = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
+            return static_cast<uint32_t>(secs < 0 ? 0 : secs);
+        }
+
+        if (!_screenSaverAvailable.load() || !_screenSaverIdleSupported.load())
             return std::nullopt;
 
         std::lock_guard<std::mutex> lock(_callBusMutex);
@@ -203,8 +256,201 @@ namespace MagicPodsCore
         }
         catch (const sdbus::Error&)
         {
+            _screenSaverIdleSupported.store(false);
             return std::nullopt;
         }
+    }
+
+    void AutoSwitchEnvironment::StartWaylandIdleWatcher()
+    {
+        const char* runtimeDir = std::getenv("XDG_RUNTIME_DIR");
+        const char* waylandDisplay = std::getenv("WAYLAND_DISPLAY");
+        if (!runtimeDir || !waylandDisplay || runtimeDir[0] == '\0' || waylandDisplay[0] == '\0')
+            return;
+
+        _waylandStop.store(false);
+        _waylandThread = std::thread(&AutoSwitchEnvironment::WaylandIdleLoop, this);
+    }
+
+    void AutoSwitchEnvironment::StopWaylandIdleWatcher()
+    {
+        _waylandStop.store(true);
+        if (_waylandThread.joinable())
+            _waylandThread.join();
+        _waylandIdleReady.store(false);
+    }
+
+    void AutoSwitchEnvironment::WaylandIdleLoop()
+    {
+        constexpr uint32_t IDLE_THRESHOLD_MS = 5000;
+        constexpr uint32_t OBJ_DISPLAY = 1;
+        constexpr uint32_t OBJ_REGISTRY = 2;
+        constexpr uint32_t OBJ_SYNC_CB = 3;
+        constexpr uint32_t OBJ_SEAT = 4;
+        constexpr uint32_t OBJ_IDLE_NOTIFIER = 5;
+        constexpr uint32_t OBJ_IDLE_NOTIFICATION = 6;
+
+        const char* runtimeDir = std::getenv("XDG_RUNTIME_DIR");
+        const char* waylandDisplay = std::getenv("WAYLAND_DISPLAY");
+        if (!runtimeDir || !waylandDisplay)
+            return;
+
+        const std::string sockPath = (waylandDisplay[0] == '/')
+            ? std::string(waylandDisplay)
+            : (std::string(runtimeDir) + "/" + waylandDisplay);
+
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0)
+            return;
+
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        if (sockPath.size() >= sizeof(addr.sun_path))
+        {
+            ::close(fd);
+            return;
+        }
+        std::strncpy(addr.sun_path, sockPath.c_str(), sizeof(addr.sun_path) - 1);
+
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0)
+        {
+            ::close(fd);
+            return;
+        }
+
+        // Request global registry + sync callback to discover wl_seat and ext_idle_notifier_v1.
+        if (!SendWaylandMessage(fd, OBJ_DISPLAY, 1, {OBJ_REGISTRY}) ||
+            !SendWaylandMessage(fd, OBJ_DISPLAY, 0, {OBJ_SYNC_CB}))
+        {
+            ::close(fd);
+            return;
+        }
+
+        uint32_t seatName = 0;
+        uint32_t idleNotifierName = 0;
+        bool registeredNotification = false;
+        std::vector<uint8_t> rxBuf;
+        rxBuf.reserve(4096);
+        uint8_t chunk[2048]{};
+
+        while (!_waylandStop.load())
+        {
+            pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            const int ready = ::poll(&pfd, 1, 250);
+            if (ready < 0)
+                break;
+            if (ready == 0)
+                continue;
+            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                break;
+
+            const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+            if (n <= 0)
+                break;
+            rxBuf.insert(rxBuf.end(), chunk, chunk + n);
+
+            size_t pos = 0;
+            bool fatalError = false;
+            while (pos + 8u <= rxBuf.size())
+            {
+                uint32_t objId = 0;
+                uint32_t sizeOp = 0;
+                std::memcpy(&objId, rxBuf.data() + pos, 4);
+                std::memcpy(&sizeOp, rxBuf.data() + pos + 4, 4);
+
+                const uint16_t size = static_cast<uint16_t>(sizeOp >> 16);
+                const uint16_t opcode = static_cast<uint16_t>(sizeOp & 0xFFFFu);
+                if (size < 8u)
+                {
+                    fatalError = true;
+                    break;
+                }
+                if (pos + size > rxBuf.size())
+                    break;
+
+                const uint8_t* payload = rxBuf.data() + pos + 8u;
+                const size_t payloadLen = size - 8u;
+
+                if (objId == OBJ_DISPLAY && opcode == 0)
+                {
+                    Logger::Debug("AutoSwitch: Wayland display protocol error, disabling Wayland idle watcher");
+                    fatalError = true;
+                    break;
+                }
+                else if (objId == OBJ_REGISTRY && opcode == 0 && payloadLen >= 12u)
+                {
+                    // wl_registry.global(uint name, string interface, uint version)
+                    uint32_t name = 0;
+                    uint32_t strLen = 0;
+                    std::memcpy(&name, payload, 4);
+                    std::memcpy(&strLen, payload + 4, 4);
+                    if (strLen > 0 && strLen <= 256u && 8u + strLen <= payloadLen)
+                    {
+                        const std::string iface(reinterpret_cast<const char*>(payload + 8u), strLen - 1u);
+                        if (iface == "wl_seat" && seatName == 0)
+                            seatName = name;
+                        else if (iface == "ext_idle_notifier_v1" && idleNotifierName == 0)
+                            idleNotifierName = name;
+                    }
+                }
+                else if (objId == OBJ_SYNC_CB && opcode == 0 && !registeredNotification)
+                {
+                    if (seatName == 0 || idleNotifierName == 0)
+                    {
+                        Logger::Debug("AutoSwitch: Wayland compositor lacks ext_idle_notifier_v1");
+                        fatalError = true;
+                        break;
+                    }
+
+                    std::vector<uint32_t> bindSeat{seatName};
+                    AppendWaylandString(bindSeat, "wl_seat");
+                    bindSeat.push_back(1u);
+                    bindSeat.push_back(OBJ_SEAT);
+
+                    std::vector<uint32_t> bindIdle{idleNotifierName};
+                    AppendWaylandString(bindIdle, "ext_idle_notifier_v1");
+                    bindIdle.push_back(1u);
+                    bindIdle.push_back(OBJ_IDLE_NOTIFIER);
+
+                    if (!SendWaylandMessage(fd, OBJ_REGISTRY, 0, bindSeat) ||
+                        !SendWaylandMessage(fd, OBJ_REGISTRY, 0, bindIdle) ||
+                        !SendWaylandMessage(fd, OBJ_IDLE_NOTIFIER, 1, {OBJ_IDLE_NOTIFICATION, IDLE_THRESHOLD_MS, OBJ_SEAT}))
+                    {
+                        fatalError = true;
+                        break;
+                    }
+
+                    registeredNotification = true;
+                    _waylandIdleReady.store(true);
+                    Logger::Info("AutoSwitch: Wayland ext_idle_notifier_v1 watcher ready (5s threshold)");
+                }
+                else if (objId == OBJ_IDLE_NOTIFICATION && opcode == 0)
+                {
+                    // ext_idle_notification_v1.idled()
+                    std::lock_guard<std::mutex> lock(_waylandIdleMutex);
+                    _waylandIsIdle = true;
+                    _waylandIdleSince = std::chrono::steady_clock::now() - std::chrono::milliseconds(IDLE_THRESHOLD_MS);
+                }
+                else if (objId == OBJ_IDLE_NOTIFICATION && opcode == 1)
+                {
+                    // ext_idle_notification_v1.resumed()
+                    std::lock_guard<std::mutex> lock(_waylandIdleMutex);
+                    _waylandIsIdle = false;
+                }
+
+                pos += size;
+            }
+
+            if (pos > 0)
+                rxBuf.erase(rxBuf.begin(), rxBuf.begin() + static_cast<std::ptrdiff_t>(pos));
+            if (fatalError)
+                break;
+        }
+
+        _waylandIdleReady.store(false);
+        ::close(fd);
     }
 
     void AutoSwitchEnvironment::ShowSwitchedNotification(const std::string& deviceName)
@@ -332,6 +578,18 @@ namespace MagicPodsCore
 
             if (pkt->op == "takeover")
             {
+                bool duplicate = false;
+                {
+                    const auto now = std::chrono::steady_clock::now();
+                    std::lock_guard<std::mutex> lock(_peersMutex);
+                    auto it = _recentTakeovers.find(pkt->fromMac);
+                    if (it != _recentTakeovers.end() && (now - it->second) < std::chrono::milliseconds(1500))
+                        duplicate = true;
+                    else
+                        _recentTakeovers[pkt->fromMac] = now;
+                }
+                if (duplicate)
+                    continue;
                 Logger::Info("AutoSwitch: received UDP peer takeover from %s (%s) for %s",
                              pkt->host.c_str(), pkt->fromMac.c_str(), pkt->airpodsMac.c_str());
                 if (_callbacks.onPeerTakeover)

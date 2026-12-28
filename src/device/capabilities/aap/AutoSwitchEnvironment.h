@@ -7,8 +7,10 @@
 #include "AutoSwitchPolicy.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -60,7 +62,16 @@ namespace MagicPodsCore
         std::atomic<bool> _screenLocked{false};
         std::atomic<uint32_t> _lastNotificationId{0};
         std::atomic<bool> _screenSaverAvailable{true};
+        std::atomic<bool> _screenSaverIdleSupported{true};
         std::atomic<bool> _notificationsAvailable{true};
+
+        // Zero-dependency Wayland ext_idle_notifier_v1 watcher (works on KDE Plasma 6 / GNOME / wlroots Wayland)
+        std::atomic<bool> _waylandStop{false};
+        std::atomic<bool> _waylandIdleReady{false};
+        std::thread _waylandThread{};
+        mutable std::mutex _waylandIdleMutex{};
+        bool _waylandIsIdle{false};
+        std::chrono::steady_clock::time_point _waylandIdleSince{};
 
         // Dedicated session bus for async signal watching (ActiveChanged + ActionInvoked)
         std::unique_ptr<sdbus::IConnection> _watchBus{};
@@ -77,9 +88,13 @@ namespace MagicPodsCore
         std::thread _udpThread{};
         mutable std::mutex _peersMutex{};
         std::set<std::string> _knownPeerIps{};
+        std::map<std::string, std::chrono::steady_clock::time_point> _recentTakeovers{};
 
         bool EnsureCallBusLocked();
         void StartSessionWatchers();
+        void StartWaylandIdleWatcher();
+        void StopWaylandIdleWatcher();
+        void WaylandIdleLoop();
         void StartUdpPeerSync();
         void StopUdpPeerSync();
         void UdpReceiveLoop();

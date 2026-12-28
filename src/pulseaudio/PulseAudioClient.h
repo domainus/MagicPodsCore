@@ -52,6 +52,7 @@ namespace MagicPodsCore{
         std::string cardName;
         std::string activePort;
         uint32_t activePortType{PA_DEVICE_PORT_TYPE_UNKNOWN};
+        bool muted{false};
         pa_cvolume volume{};
 
         bool IsOnCard(const CardInfo& cardInfo) const {
@@ -101,6 +102,7 @@ namespace MagicPodsCore{
             void StartOutputPeakMonitor(const std::string& cardName);
             void StopOutputPeakMonitor();
             bool IsOutputAudible() const { return _outputAudible.load(); }
+            bool ProbeDefaultSinkAudible(std::chrono::milliseconds window = std::chrono::milliseconds(200));
             static bool IsAutoSwitchTriggerStream(const SinkInputInfo& info);
         private:
             Event<CardInfo> _onAudioCardPropertyChangedEvent{};

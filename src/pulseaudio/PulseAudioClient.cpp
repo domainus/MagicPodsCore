@@ -397,6 +397,7 @@ namespace MagicPodsCore
                 SinkInfo out{};
                 out.index = info->index;
                 out.card = info->card;
+                out.muted = info->mute != 0;
                 out.volume = info->volume;
                 if (info->name)
                     out.name = info->name;
@@ -432,6 +433,7 @@ namespace MagicPodsCore
                 SinkInfo out{};
                 out.index = info->index;
                 out.card = info->card;
+                out.muted = info->mute != 0;
                 out.volume = info->volume;
                 if (info->name)
                     out.name = info->name;
@@ -833,6 +835,103 @@ namespace MagicPodsCore
             _peakThread.join();
         _peakCardName.clear();
         _outputAudible.store(false);
+    }
+
+    bool PulseAudioClient::ProbeDefaultSinkAudible(std::chrono::milliseconds window)
+    {
+        constexpr float AUDIBLE_PEAK_THRESHOLD = 0.0005f; // ~ -66 dBFS
+
+        const auto defaultSinkName = GetDefaultSinkName();
+        if (!defaultSinkName.has_value() || defaultSinkName->empty())
+            return true;
+
+        // If the user explicitly muted their speakers, the monitor emits zeros;
+        // fail open so intentional playback still switches to AirPods.
+        if (auto sink = GetSinkInfoByName(*defaultSinkName); sink.has_value() && sink->muted)
+            return true;
+
+        TemporaryPulseConnection connection{};
+        if (!connection.Connect("MagicPodsCore-AudibleProbe"))
+            return true;
+
+        pa_sample_spec spec{};
+        spec.format = PA_SAMPLE_FLOAT32NE;
+        spec.rate = 20; // 20 Hz peak samples -> first sample in ~50 ms
+        spec.channels = 1;
+
+        pa_proplist* props = pa_proplist_new();
+        pa_proplist_sets(props, PA_PROP_APPLICATION_NAME, "MagicPodsCore Audible Probe");
+        pa_proplist_sets(props, PA_PROP_MEDIA_ROLE, "abstract");
+
+        pa_stream* stream = pa_stream_new_with_proplist(connection.Context, "Audible Probe", &spec, nullptr, props);
+        pa_proplist_free(props);
+        if (!stream)
+            return true;
+
+        struct ProbeState
+        {
+            bool sawSample{false};
+            bool audible{false};
+        } probe{};
+
+        pa_stream_set_read_callback(
+            stream,
+            [](pa_stream* s, size_t, void* userdata)
+            {
+                auto* st = static_cast<ProbeState*>(userdata);
+                const void* data = nullptr;
+                size_t nbytes = 0;
+                while (pa_stream_peek(s, &data, &nbytes) == 0 && nbytes > 0)
+                {
+                    st->sawSample = true;
+                    if (data)
+                    {
+                        const auto* samples = static_cast<const float*>(data);
+                        const size_t count = nbytes / sizeof(float);
+                        for (size_t i = 0; i < count; ++i)
+                        {
+                            if (std::fabs(samples[i]) > AUDIBLE_PEAK_THRESHOLD)
+                                st->audible = true;
+                        }
+                    }
+                    pa_stream_drop(s);
+                }
+            },
+            &probe);
+
+        pa_buffer_attr attr{};
+        attr.maxlength = static_cast<uint32_t>(-1);
+        attr.fragsize = sizeof(float);
+
+        const auto flags = static_cast<pa_stream_flags_t>(
+            PA_STREAM_PEAK_DETECT |
+            PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND |
+            PA_STREAM_ADJUST_LATENCY |
+            PA_STREAM_DONT_MOVE);
+
+        const std::string monitorSource = *defaultSinkName + ".monitor";
+        bool connected = (pa_stream_connect_record(stream, monitorSource.c_str(), &attr, flags) == 0);
+        if (connected)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + window;
+            while (std::chrono::steady_clock::now() < deadline && !probe.audible)
+            {
+                if (pa_mainloop_iterate(connection.MainLoop, 0, nullptr) < 0)
+                    break;
+                const auto stState = pa_stream_get_state(stream);
+                if (stState == PA_STREAM_FAILED || stState == PA_STREAM_TERMINATED)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+
+        pa_stream_set_read_callback(stream, nullptr, nullptr);
+        pa_stream_disconnect(stream);
+        pa_stream_unref(stream);
+
+        if (!connected)
+            return true;
+        return probe.audible;
     }
 
     void PulseAudioClient::PeakMonitorLoop(std::string cardName)
