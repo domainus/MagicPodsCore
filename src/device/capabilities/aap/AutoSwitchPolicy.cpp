@@ -68,26 +68,28 @@ namespace MagicPodsCore
         const std::string bin = BasenameLower(info.processBinary);
         const std::string app = ToLowerCopy(info.applicationName);
 
-        // Explicit high-intent binaries: games, emulators, media players, DAWs, voice chat.
+        // Explicit high-intent binaries: games, emulators, media players, DAWs.
+        // Note: Discord/Vesktop/chat apps emit frequent short notification pings under media=Playback,
+        // so they are classified Low unless they set media.role=phone|communication (handled above).
         if (EqualsAny(bin, {
                 "wine", "wine64", "wine-preloader", "wine64-preloader", "wineserver", "proton",
                 "gamescope", "retroarch", "dolphin-emu", "pcsx2", "pcsx2-qt", "rpcs3", "ryujinx",
                 "yuzu", "cemu", "snes9x", "mgba", "citra", "duckstation", "ppsspp", "xemu", "shadps4",
                 "mpv", "vlc", "celluloid", "haruna", "spotify", "elisa", "rhythmbox", "clementine",
                 "strawberry", "amberol", "kodi", "plex", "plexamp", "jellyfinmediaplayer",
-                "discord", "vesktop", "armcord", "teamspeak", "ts3client_linux_amd64", "mumble",
-                "zoom", "reaper", "ardour", "audacity", "obs"}))
+                "reaper", "ardour", "audacity", "obs"}))
         {
             return StreamIntent::High;
         }
 
-        if (ContainsAny(app, {"discord", "vesktop", "spotify", "mpv", "vlc", "wine", "proton", "kodi", "plex"}))
+        if (ContainsAny(app, {"spotify", "mpv", "vlc", "wine", "proton", "kodi", "plex"}))
             return StreamIntent::High;
 
         // Low-intent desktop/Electron/chat/IDE/terminal apps that frequently emit brief pings or UI sounds.
         if (EqualsAny(bin, {
                 "t3code", "t3-code", "electron", "code", "code-insiders", "codium", "cursor", "zed",
-                "slack", "telegram-desktop", "signal-desktop", "element-desktop", "thunderbird",
+                "discord", "vesktop", "vesktop.bin", "armcord", "slack", "telegram-desktop",
+                "signal-desktop", "element-desktop", "thunderbird",
                 "konsole", "kitty", "alacritty", "ghostty", "wezterm-gui", "foot",
                 "gnome-terminal-server", "plasmashell", "kwin_wayland", "ksmserver", "kded6"}))
         {
@@ -95,8 +97,8 @@ namespace MagicPodsCore
         }
 
         if (ContainsAny(app, {
-                "t3 code", "t3code", "vscode", "visual studio code", "slack",
-                "telegram", "signal", "element", "thunderbird"}))
+                "t3 code", "t3code", "vscode", "visual studio code", "discord", "vesktop", "armcord",
+                "slack", "telegram", "signal", "element", "thunderbird"}))
         {
             return StreamIntent::Low;
         }
@@ -129,11 +131,8 @@ namespace MagicPodsCore
         if (!ctx.isConnected && ctx.inCaseFresh)
             return {false, std::chrono::milliseconds{0}, "in charging case"};
 
-        if (ctx.idleSeconds.has_value() && *ctx.idleSeconds >= AWAY_IDLE_SECONDS &&
-            ctx.intent != StreamIntent::High)
-        {
+        if (ctx.idleSeconds.has_value() && *ctx.idleSeconds >= AWAY_IDLE_SECONDS)
             return {false, std::chrono::milliseconds{0}, "user away"};
-        }
 
         if (ctx.intent == StreamIntent::Low)
         {

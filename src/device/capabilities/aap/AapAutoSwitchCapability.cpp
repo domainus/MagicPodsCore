@@ -1034,16 +1034,19 @@ namespace MagicPodsCore
         ctx.inCaseFresh = device.IsBleInCaseFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
 
         const auto bleState = device.GetFreshBleConnectionState(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
+        const bool bleCall = bleState.has_value() && bleState->second >= 2;
+        const bool bleMedia = bleState.has_value() && bleState->second == 1;
         if (isConnected)
         {
             const uint8_t srcType = _remoteAudioSourceType.load();
-            ctx.remoteCallActive = (srcType == 1);
-            ctx.remoteMediaActive = (srcType == 2) || _remotePeerStreaming.load();
+            const bool notOwnedHere = !_ownsConnection.load();
+            ctx.remoteCallActive = (srcType == 1) || (notOwnedHere && bleCall);
+            ctx.remoteMediaActive = (srcType == 2) || _remotePeerStreaming.load() || (notOwnedHere && bleMedia);
         }
-        else if (bleState.has_value())
+        else
         {
-            ctx.remoteCallActive = (bleState->second >= 2);
-            ctx.remoteMediaActive = (bleState->second == 1);
+            ctx.remoteCallActive = bleCall;
+            ctx.remoteMediaActive = bleMedia;
         }
 
         return AutoSwitchPolicy::Evaluate(ctx);

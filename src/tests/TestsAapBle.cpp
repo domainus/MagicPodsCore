@@ -1160,10 +1160,16 @@ bool TestsAapBle::TestAutoSwitchIntentAndPolicy()
     if (AutoSwitchPolicy::ClassifyStreamIntent(proton) != StreamIntent::High)
         return false;
 
-    SinkInputInfo discord{};
-    discord.applicationName = "Vesktop";
-    discord.processBinary = "electron";
-    if (AutoSwitchPolicy::ClassifyStreamIntent(discord) != StreamIntent::High)
+    SinkInputInfo discordPing{};
+    discordPing.applicationName = "vesktop";
+    discordPing.processBinary = "vesktop.bin";
+    discordPing.mediaName = "Playback";
+    if (AutoSwitchPolicy::ClassifyStreamIntent(discordPing) != StreamIntent::Low)
+        return false;
+
+    SinkInputInfo discordCall = discordPing;
+    discordCall.mediaRole = "communication";
+    if (AutoSwitchPolicy::ClassifyStreamIntent(discordCall) != StreamIntent::High)
         return false;
 
     SinkInputInfo t3{};
@@ -1207,7 +1213,7 @@ bool TestsAapBle::TestAutoSwitchIntentAndPolicy()
     if (AutoSwitchPolicy::Evaluate(ctx).allowed)
         return false;
 
-    // Away (>45s idle) blocks Normal & Low, allows High
+    // Away (>=45s idle) blocks ALL streams including High
     ctx = {};
     ctx.intent = StreamIntent::Normal;
     ctx.isConnected = true;
@@ -1215,7 +1221,7 @@ bool TestsAapBle::TestAutoSwitchIntentAndPolicy()
     if (AutoSwitchPolicy::Evaluate(ctx).allowed)
         return false;
     ctx.intent = StreamIntent::High;
-    if (!AutoSwitchPolicy::Evaluate(ctx).allowed)
+    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
         return false;
 
     // Remote media active: Low blocked, idle Normal blocked, active Normal gets 900ms, SteamOS (nullopt) Normal gets 900ms, High gets 250ms
