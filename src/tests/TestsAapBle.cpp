@@ -1197,23 +1197,35 @@ bool TestsAapBle::TestAutoSwitchIntentAndPolicy()
     if (AutoSwitchPolicy::Evaluate(ctx).allowed)
         return false;
 
-    // Active remote call blocks everything
+    // Active remote call (remoteScore=100) blocks EVERYTHING including focused MPRIS Play (localScore=85)
     ctx = {};
-    ctx.intent = StreamIntent::High;
+    ctx.isMprisPlay = true;
+    ctx.isFocusedWindow = true;
+    ctx.hasFocusTracking = true;
     ctx.isConnected = true;
     ctx.remoteCallActive = true;
-    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
+    auto overCall = AutoSwitchPolicy::Evaluate(ctx);
+    if (overCall.allowed || overCall.remoteScore != AutoSwitchPolicy::SCORE_REMOTE_CALL)
         return false;
+
+    // Teams / VoIP TiPi detection
+    if (!AutoSwitchPolicy::IsRemoteVoipApp("JplayingApp_com.microsoft.teams2.modulehostRhostStreamingStateBNO") ||
+        !AutoSwitchPolicy::IsRemoteVoipApp("XotherDeviceAudioCategory1") ||
+        AutoSwitchPolicy::IsRemoteVoipApp("JplayingApp_com.google.ios.youtubeRhostStreamingStateCYES"))
+    {
+        return false;
+    }
 
     // Charging case blocks cold takeover
     ctx = {};
     ctx.intent = StreamIntent::High;
+    ctx.isMprisPlay = true;
     ctx.isConnected = false;
     ctx.inCaseFresh = true;
     if (AutoSwitchPolicy::Evaluate(ctx).allowed)
         return false;
 
-    // Away (>=45s idle) blocks ALL streams including High
+    // Away (>=45s idle) blocks ALL streams including High / MPRIS
     ctx = {};
     ctx.intent = StreamIntent::Normal;
     ctx.isConnected = true;
@@ -1221,47 +1233,82 @@ bool TestsAapBle::TestAutoSwitchIntentAndPolicy()
     if (AutoSwitchPolicy::Evaluate(ctx).allowed)
         return false;
     ctx.intent = StreamIntent::High;
+    ctx.isMprisPlay = true;
     if (AutoSwitchPolicy::Evaluate(ctx).allowed)
         return false;
 
-    // Remote media active: Low blocked, idle Normal blocked, active Normal gets 900ms, SteamOS (nullopt) Normal gets 900ms, High gets 250ms
+    // Desktop focus tracking: unfocused background window (e.g. mon_que.exe / background tab)
+    // gets localScore=0 when disconnected (cannot cold-steal) and localScore=35 when warm (cannot beat remote media=70)
     ctx = {};
-    ctx.isConnected = true;
-    ctx.remoteMediaActive = true;
-    ctx.intent = StreamIntent::Low;
-    ctx.idleSeconds = 1;
-    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
-        return false;
-
+    ctx.hasFocusTracking = true;
+    ctx.isFocusedWindow = false;
     ctx.intent = StreamIntent::Normal;
-    ctx.idleSeconds = 20;
-    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
-        return false;
-
-    ctx.idleSeconds = 2;
-    auto normalOverRemote = AutoSwitchPolicy::Evaluate(ctx);
-    if (!normalOverRemote.allowed || normalOverRemote.requiredDebounce != AutoSwitchPolicy::REMOTE_MEDIA_NORMAL_DEBOUNCE)
-        return false;
-
-    ctx.idleSeconds = std::nullopt;
-    auto steamOsOverRemote = AutoSwitchPolicy::Evaluate(ctx);
-    if (!steamOsOverRemote.allowed || steamOsOverRemote.requiredDebounce != AutoSwitchPolicy::REMOTE_MEDIA_NORMAL_DEBOUNCE)
-        return false;
-
-    ctx.intent = StreamIntent::High;
-    auto highOverRemote = AutoSwitchPolicy::Evaluate(ctx);
-    if (!highOverRemote.allowed || highOverRemote.requiredDebounce != AutoSwitchPolicy::FAST_DEBOUNCE)
-        return false;
-
-    // Remote idle: Low blocked on cold takeover, allowed with 1200ms on warm when active
-    ctx = {};
-    ctx.intent = StreamIntent::Low;
     ctx.isConnected = false;
     ctx.idleSeconds = 1;
     if (AutoSwitchPolicy::Evaluate(ctx).allowed)
         return false;
 
     ctx.isConnected = true;
+    ctx.remoteMediaActive = true;
+    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
+        return false;
+
+    ctx.remoteMediaActive = false;
+    ctx.remoteConnected = true; // remoteScore=20 -> unfocused warm localScore=35 beats idle remote
+    auto unfocusedOverIdle = AutoSwitchPolicy::Evaluate(ctx);
+    if (!unfocusedOverIdle.allowed || unfocusedOverIdle.requiredDebounce != AutoSwitchPolicy::UNFOCUSED_DEBOUNCE)
+        return false;
+
+    // Focused foreground browser over active remote media (75 > 70, 800ms debounce)
+    ctx = {};
+    ctx.hasFocusTracking = true;
+    ctx.isFocusedWindow = true;
+    ctx.intent = StreamIntent::Normal;
+    ctx.isConnected = false;
+    ctx.remoteMediaActive = true;
+    ctx.idleSeconds = 2;
+    auto focusedOverMedia = AutoSwitchPolicy::Evaluate(ctx);
+    if (!focusedOverMedia.allowed ||
+        focusedOverMedia.localScore != AutoSwitchPolicy::SCORE_LOCAL_FOCUSED ||
+        focusedOverMedia.remoteScore != AutoSwitchPolicy::SCORE_REMOTE_MEDIA ||
+        focusedOverMedia.requiredDebounce != AutoSwitchPolicy::FOCUSED_OVER_MEDIA_DEBOUNCE)
+    {
+        return false;
+    }
+
+    // SteamOS active game over remote media (85 > 70, 250ms debounce)
+    ctx = {};
+    ctx.hasFocusTracking = true;
+    ctx.isFocusedWindow = true;
+    ctx.isSteamGame = true;
+    ctx.remoteMediaActive = true;
+    ctx.idleSeconds = std::nullopt;
+    auto steamGameOverMedia = AutoSwitchPolicy::Evaluate(ctx);
+    if (!steamGameOverMedia.allowed ||
+        steamGameOverMedia.localScore != AutoSwitchPolicy::SCORE_LOCAL_HIGH ||
+        steamGameOverMedia.requiredDebounce != AutoSwitchPolicy::FAST_DEBOUNCE)
+    {
+        return false;
+    }
+
+    // Low-intent (Vesktop/Discord ping) blocked on cold takeover and over remote media
+    ctx = {};
+    ctx.intent = StreamIntent::Low;
+    ctx.hasFocusTracking = true;
+    ctx.isFocusedWindow = false;
+    ctx.isConnected = false;
+    ctx.idleSeconds = 1;
+    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
+        return false;
+
+    ctx.isConnected = true;
+    ctx.isFocusedWindow = true;
+    ctx.remoteMediaActive = true;
+    if (AutoSwitchPolicy::Evaluate(ctx).allowed)
+        return false;
+
+    ctx.remoteMediaActive = false;
+    ctx.remoteConnected = true;
     auto warmLow = AutoSwitchPolicy::Evaluate(ctx);
     if (!warmLow.allowed || warmLow.requiredDebounce != AutoSwitchPolicy::LOW_INTENT_DEBOUNCE)
         return false;

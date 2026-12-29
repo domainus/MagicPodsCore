@@ -19,6 +19,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <sstream>
 #include <string_view>
@@ -34,6 +35,60 @@ namespace MagicPodsCore
         constexpr auto NOTIFICATIONS_SERVICE = "org.freedesktop.Notifications";
         constexpr auto NOTIFICATIONS_PATH = "/org/freedesktop/Notifications";
         constexpr auto NOTIFICATIONS_INTERFACE = "org.freedesktop.Notifications";
+
+        constexpr auto KWIN_SERVICE = "org.kde.KWin";
+        constexpr auto KWIN_SCRIPTING_PATH = "/Scripting";
+        constexpr auto KWIN_SCRIPTING_INTERFACE = "org.kde.kwin.Scripting";
+        constexpr auto KWIN_SCRIPT_NAME = "magicpods_focus_watcher";
+        constexpr auto FOCUS_OBJECT_PATH = "/Focus";
+        constexpr auto FOCUS_INTERFACE = "app.magicpods.AutoSwitchFocus";
+
+        std::string ToLowerCopy(std::string s)
+        {
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            return s;
+        }
+
+        std::string BasenameLower(const std::string& pathOrName)
+        {
+            const size_t slash = pathOrName.find_last_of("/\\");
+            std::string base = (slash == std::string::npos) ? pathOrName : pathOrName.substr(slash + 1);
+            return ToLowerCopy(std::move(base));
+        }
+
+        std::string ReadProcComm(int pid)
+        {
+            if (pid <= 1)
+                return {};
+            std::ifstream f("/proc/" + std::to_string(pid) + "/comm");
+            std::string line;
+            if (!std::getline(f, line))
+                return {};
+            while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
+                line.pop_back();
+            return line;
+        }
+
+        int ReadProcPpid(int pid)
+        {
+            if (pid <= 1)
+                return 0;
+            std::ifstream f("/proc/" + std::to_string(pid) + "/stat");
+            std::string content;
+            if (!std::getline(f, content))
+                return 0;
+            const size_t closeParen = content.rfind(')');
+            if (closeParen == std::string::npos || closeParen + 2 >= content.size())
+                return 0;
+            std::istringstream iss(content.substr(closeParen + 2));
+            char state = 0;
+            int ppid = 0;
+            if (!(iss >> state >> ppid))
+                return 0;
+            return ppid;
+        }
 
         std::string ToUpperMac(std::string mac)
         {
@@ -112,7 +167,10 @@ namespace MagicPodsCore
           _hostName(GetLocalHostName()),
           _callbacks(std::move(callbacks))
     {
+        _steamOsGameMode = (std::getenv("GAMESCOPE_WAYLAND_DISPLAY") != nullptr) ||
+                           (std::getenv("SteamGamepadUI") != nullptr);
         StartSessionWatchers();
+        StartKwinFocusWatcher();
         StartWaylandIdleWatcher();
         StartUdpPeerSync();
     }
@@ -121,9 +179,11 @@ namespace MagicPodsCore
     {
         StopUdpPeerSync();
         StopWaylandIdleWatcher();
+        StopKwinFocusWatcher();
         if (_watchBus)
         {
             _watchBus->leaveEventLoop();
+            _focusObject.reset();
             _screenSaverSlot.reset();
             _notificationActionSlot.reset();
             _watchBus.reset();
@@ -215,15 +275,212 @@ namespace MagicPodsCore
                     }
                 });
 
+            _focusObject = sdbus::createObject(*_watchBus, FOCUS_OBJECT_PATH);
+            _focusObject->registerMethod("SetActiveWindow")
+                .onInterface(FOCUS_INTERFACE)
+                .implementedAs([this](int32_t pid, const std::string& resourceClass, const std::string& resourceName)
+                {
+                    std::lock_guard<std::mutex> lock(_focusMutex);
+                    _focusedPid = static_cast<int>(pid);
+                    _focusedClass = ToLowerCopy(resourceClass);
+                    _focusedName = ToLowerCopy(resourceName);
+                });
+            _focusObject->finishRegistration();
+
             _watchBus->enterEventLoopAsync();
         }
         catch (const sdbus::Error& e)
         {
             Logger::Debug("AutoSwitch: session bus watchers unavailable: %s", e.getMessage().c_str());
+            _focusObject.reset();
             _screenSaverSlot.reset();
             _notificationActionSlot.reset();
             _watchBus.reset();
         }
+    }
+
+    void AutoSwitchEnvironment::StartKwinFocusWatcher()
+    {
+        if (!_watchBus || !_focusObject)
+            return;
+
+        const std::string uniqueName = _watchBus->getUniqueName();
+        if (uniqueName.empty())
+            return;
+
+        std::lock_guard<std::mutex> lock(_callBusMutex);
+        if (!EnsureCallBusLocked())
+            return;
+
+        try
+        {
+            auto scriptingProxy = sdbus::createProxy(*_callBus, KWIN_SERVICE, KWIN_SCRIPTING_PATH);
+            // Probe KWin Scripting availability (silently exits on non-KDE / SteamOS Game Mode).
+            bool alreadyLoaded = false;
+            scriptingProxy->callMethod("isScriptLoaded")
+                .onInterface(KWIN_SCRIPTING_INTERFACE)
+                .withArguments(std::string(KWIN_SCRIPT_NAME))
+                .storeResultsTo(alreadyLoaded);
+
+            if (alreadyLoaded)
+            {
+                bool unloaded = false;
+                scriptingProxy->callMethod("unloadScript")
+                    .onInterface(KWIN_SCRIPTING_INTERFACE)
+                    .withArguments(std::string(KWIN_SCRIPT_NAME))
+                    .storeResultsTo(unloaded);
+            }
+
+            const char* runtimeDir = std::getenv("XDG_RUNTIME_DIR");
+            const std::string dir = (runtimeDir && runtimeDir[0] != '\0') ? std::string(runtimeDir) : std::string("/tmp");
+            _kwinScriptPath = dir + "/magicpods-kwin-focus-" + std::to_string(::getpid()) + ".js";
+
+            {
+                std::ofstream js(_kwinScriptPath, std::ios::trunc);
+                if (!js)
+                {
+                    _kwinScriptPath.clear();
+                    return;
+                }
+                js << "function mpNotify(w) {\n"
+                   << "    var pid = (w && w.pid) ? w.pid : 0;\n"
+                   << "    var cls = (w && w.resourceClass) ? String(w.resourceClass) : \"\";\n"
+                   << "    var name = (w && w.resourceName) ? String(w.resourceName) : \"\";\n"
+                   << "    callDBus(\"" << uniqueName << "\", \"" << FOCUS_OBJECT_PATH << "\", \""
+                   << FOCUS_INTERFACE << "\", \"SetActiveWindow\", pid, cls, name);\n"
+                   << "}\n"
+                   << "workspace.windowActivated.connect(mpNotify);\n"
+                   << "mpNotify(workspace.activeWindow);\n";
+            }
+
+            int32_t scriptId = -1;
+            scriptingProxy->callMethod("loadScript")
+                .onInterface(KWIN_SCRIPTING_INTERFACE)
+                .withArguments(_kwinScriptPath, std::string(KWIN_SCRIPT_NAME))
+                .storeResultsTo(scriptId);
+
+            if (scriptId >= 0)
+            {
+                try
+                {
+                    auto scriptProxy = sdbus::createProxy(
+                        *_callBus, KWIN_SERVICE, "/Scripting/Script" + std::to_string(scriptId));
+                    scriptProxy->callMethod("run").onInterface("org.kde.kwin.Script");
+                }
+                catch (const sdbus::Error&)
+                {
+                    scriptingProxy->callMethod("start").onInterface(KWIN_SCRIPTING_INTERFACE);
+                }
+                _kwinFocusActive.store(true);
+                Logger::Info("AutoSwitch: KWin focused-window watcher ready (scriptId=%d)", scriptId);
+            }
+        }
+        catch (const sdbus::Error&)
+        {
+            _kwinFocusActive.store(false);
+            if (!_kwinScriptPath.empty())
+            {
+                ::unlink(_kwinScriptPath.c_str());
+                _kwinScriptPath.clear();
+            }
+            Logger::Debug("AutoSwitch: org.kde.KWin Scripting unavailable (focus tracking disabled)");
+        }
+    }
+
+    void AutoSwitchEnvironment::StopKwinFocusWatcher()
+    {
+        if (_kwinFocusActive.exchange(false))
+        {
+            std::lock_guard<std::mutex> lock(_callBusMutex);
+            if (EnsureCallBusLocked())
+            {
+                try
+                {
+                    auto scriptingProxy = sdbus::createProxy(*_callBus, KWIN_SERVICE, KWIN_SCRIPTING_PATH);
+                    bool unloaded = false;
+                    scriptingProxy->callMethod("unloadScript")
+                        .onInterface(KWIN_SCRIPTING_INTERFACE)
+                        .withArguments(std::string(KWIN_SCRIPT_NAME))
+                        .storeResultsTo(unloaded);
+                }
+                catch (const sdbus::Error&)
+                {
+                }
+            }
+        }
+        if (!_kwinScriptPath.empty())
+        {
+            ::unlink(_kwinScriptPath.c_str());
+            _kwinScriptPath.clear();
+        }
+    }
+
+    bool AutoSwitchEnvironment::IsSteamGameProcess(int pid)
+    {
+        int cur = pid;
+        for (int depth = 0; depth < 16 && cur > 1; ++depth)
+        {
+            const std::string comm = ToLowerCopy(ReadProcComm(cur));
+            if (comm == "reaper" || comm == "gamescope" ||
+                comm == "pressure-vessel" || comm == "pv-bwrap" ||
+                comm == "wine" || comm == "wine64" ||
+                comm == "wine-preloader" || comm == "wine64-preloader" ||
+                comm == "wineserver")
+            {
+                return true;
+            }
+            const int parent = ReadProcPpid(cur);
+            if (parent <= 1 || parent == cur)
+                break;
+            cur = parent;
+        }
+        return false;
+    }
+
+    bool AutoSwitchEnvironment::IsStreamInFocusedWindow(const SinkInputInfo& info) const
+    {
+        int focusedPid = 0;
+        std::string focusedClass;
+        std::string focusedName;
+        {
+            std::lock_guard<std::mutex> lock(_focusMutex);
+            focusedPid = _focusedPid;
+            focusedClass = _focusedClass;
+            focusedName = _focusedName;
+        }
+
+        if (focusedPid <= 0 && focusedClass.empty() && focusedName.empty())
+            return false;
+
+        // 1. Direct PID or ancestor PID match (handles Chromium/Firefox/Wine child audio processes).
+        if (focusedPid > 0 && info.processId > 1)
+        {
+            int cur = info.processId;
+            for (int depth = 0; depth < 16 && cur > 1; ++depth)
+            {
+                if (cur == focusedPid)
+                    return true;
+                const int parent = ReadProcPpid(cur);
+                if (parent <= 1 || parent == cur)
+                    break;
+                cur = parent;
+            }
+        }
+
+        // 2. Window class/name match against stream binary or app name (handles sandboxed/Flatpak/Wine).
+        const std::string bin = BasenameLower(info.processBinary);
+        const std::string app = ToLowerCopy(info.applicationName);
+        auto matchesToken = [&](const std::string& token) -> bool {
+            if (token.size() < 3)
+                return false;
+            if (!bin.empty() && (bin == token || bin.find(token) != std::string::npos || token.find(bin) != std::string::npos))
+                return true;
+            if (!app.empty() && (app == token || app.find(token) != std::string::npos || token.find(app) != std::string::npos))
+                return true;
+            return false;
+        };
+
+        return matchesToken(focusedClass) || matchesToken(focusedName);
     }
 
     std::optional<uint32_t> AutoSwitchEnvironment::GetSessionIdleSeconds()
@@ -470,7 +727,7 @@ namespace MagicPodsCore
             const std::string appIcon = "audio-headphones";
             const std::string summary = deviceName.empty() ? std::string("AirPods") : deviceName;
             const std::string body = "Audio moved to " + _hostName;
-            const std::vector<std::string> actions = {"undo", "Switch Back"};
+            const std::vector<std::string> actions = {"undo", "Switch Back (10m)"};
             const std::map<std::string, sdbus::Variant> hints = {
                 {"transient", sdbus::Variant(true)},
                 {"urgency", sdbus::Variant(static_cast<uint8_t>(0))},

@@ -1235,6 +1235,10 @@ namespace MagicPodsCore
         entry.muted = info->mute != 0;
         if (info->proplist)
         {
+            if (const char* pidStr = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_PROCESS_ID))
+            {
+                try { entry.processId = std::stoi(pidStr); } catch (const std::exception&) { entry.processId = 0; }
+            }
             if (const char* app = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_NAME))
                 entry.applicationName = app;
             if (const char* role = pa_proplist_gets(info->proplist, PA_PROP_MEDIA_ROLE))

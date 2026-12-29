@@ -59,6 +59,23 @@ namespace MagicPodsCore
         }
     }
 
+    bool AutoSwitchPolicy::IsLocalCallStream(const SinkInputInfo& info)
+    {
+        const std::string role = ToLowerCopy(info.mediaRole);
+        return EqualsAny(role, {"phone", "communication"});
+    }
+
+    bool AutoSwitchPolicy::IsRemoteVoipApp(const std::string& printableTiPiText)
+    {
+        const std::string lower = ToLowerCopy(printableTiPiText);
+        if (lower.find("otherdeviceaudiocategory1") != std::string::npos)
+            return true;
+        return ContainsAny(lower, {
+            "microsoft.teams", "us.zoom.", "facetime", "callservicesd",
+            "incallservice", "webex", "google.meet", "com.skype", "huddle", "ringcentral"
+        });
+    }
+
     StreamIntent AutoSwitchPolicy::ClassifyStreamIntent(const SinkInputInfo& info)
     {
         const std::string role = ToLowerCopy(info.mediaRole);
@@ -69,7 +86,7 @@ namespace MagicPodsCore
         const std::string app = ToLowerCopy(info.applicationName);
 
         // Explicit high-intent binaries: games, emulators, media players, DAWs.
-        // Note: Discord/Vesktop/chat apps emit frequent short notification pings under media=Playback,
+        // Discord/Vesktop/chat apps emit frequent short notification pings under media=Playback,
         // so they are classified Low unless they set media.role=phone|communication (handled above).
         if (EqualsAny(bin, {
                 "wine", "wine64", "wine-preloader", "wine64-preloader", "wineserver", "proton",
@@ -123,40 +140,153 @@ namespace MagicPodsCore
     TakeoverPolicyDecision AutoSwitchPolicy::Evaluate(const TakeoverPolicyContext& ctx)
     {
         if (ctx.screenLocked)
-            return {false, std::chrono::milliseconds{0}, "screen locked"};
-
-        if (ctx.remoteCallActive)
-            return {false, std::chrono::milliseconds{0}, "remote call active"};
+            return {false, 0, SCORE_REMOTE_CALL, std::chrono::milliseconds{0}, "screen locked"};
 
         if (!ctx.isConnected && ctx.inCaseFresh)
-            return {false, std::chrono::milliseconds{0}, "in charging case"};
+            return {false, 0, SCORE_REMOTE_CALL, std::chrono::milliseconds{0}, "in charging case"};
 
         if (ctx.idleSeconds.has_value() && *ctx.idleSeconds >= AWAY_IDLE_SECONDS)
-            return {false, std::chrono::milliseconds{0}, "user away"};
+            return {false, 0, SCORE_REMOTE_CALL, std::chrono::milliseconds{0}, "user away"};
 
-        if (ctx.intent == StreamIntent::Low)
-        {
-            if (!ctx.isConnected)
-                return {false, std::chrono::milliseconds{0}, "low-intent blocked for cold takeover"};
-            if (ctx.remoteMediaActive)
-                return {false, std::chrono::milliseconds{0}, "low-intent blocked during remote media"};
-            if (ctx.idleSeconds.has_value() && *ctx.idleSeconds >= LOW_INTENT_ACTIVE_USER_MAX_IDLE_SECONDS)
-                return {false, std::chrono::milliseconds{0}, "low-intent blocked while user idle"};
-            return {true, LOW_INTENT_DEBOUNCE, "low-intent sustained"};
-        }
+        int remoteScore = 0;
+        if (ctx.remoteCallActive)
+            remoteScore = SCORE_REMOTE_CALL;
+        else if (ctx.remoteMediaActive)
+            remoteScore = SCORE_REMOTE_MEDIA;
+        else if (ctx.remoteConnected)
+            remoteScore = SCORE_REMOTE_IDLE;
 
-        if (ctx.intent == StreamIntent::Normal)
+        const bool userActive = !ctx.idleSeconds.has_value() ||
+                                (*ctx.idleSeconds < ACTIVE_INPUT_MAX_IDLE_SECONDS);
+
+        int localScore = 0;
+        std::chrono::milliseconds debounce = FAST_DEBOUNCE;
+        const char* reason = "blocked";
+
+        if (ctx.isMprisPlay)
         {
-            if (ctx.remoteMediaActive)
+            if (userActive)
             {
-                if (ctx.idleSeconds.has_value() && *ctx.idleSeconds >= REMOTE_MEDIA_ACTIVE_USER_MAX_IDLE_SECONDS)
-                    return {false, std::chrono::milliseconds{0}, "normal stream blocked while idle during remote media"};
-                return {true, REMOTE_MEDIA_NORMAL_DEBOUNCE, "normal stream over remote media"};
+                localScore = SCORE_LOCAL_HIGH;
+                debounce = FAST_DEBOUNCE;
+                reason = "explicit MPRIS play";
             }
-            return {true, FAST_DEBOUNCE, "normal stream"};
+            else
+            {
+                localScore = SCORE_LOCAL_UNFOCUSED;
+                debounce = REMOTE_MEDIA_NORMAL_DEBOUNCE;
+                reason = "MPRIS play while idle";
+            }
+        }
+        else if (ctx.isLocalCall)
+        {
+            localScore = userActive ? SCORE_LOCAL_HIGH : SCORE_LOCAL_UNFOCUSED;
+            debounce = userActive ? FAST_DEBOUNCE : REMOTE_MEDIA_NORMAL_DEBOUNCE;
+            reason = userActive ? "local call/voice" : "local call while idle";
+        }
+        else if (ctx.isSteamGame)
+        {
+            if (ctx.hasFocusTracking && !ctx.isFocusedWindow)
+            {
+                localScore = (ctx.isConnected && userActive) ? SCORE_LOCAL_UNFOCUSED : 0;
+                debounce = LOW_INTENT_DEBOUNCE;
+                reason = "unfocused game";
+            }
+            else if (userActive)
+            {
+                localScore = SCORE_LOCAL_HIGH;
+                debounce = FAST_DEBOUNCE;
+                reason = "active Steam game";
+            }
+            else
+            {
+                localScore = SCORE_LOCAL_UNFOCUSED;
+                debounce = LOW_INTENT_DEBOUNCE;
+                reason = "Steam game while idle";
+            }
+        }
+        else if (ctx.intent == StreamIntent::Low)
+        {
+            if (ctx.isConnected && userActive && (!ctx.hasFocusTracking || ctx.isFocusedWindow))
+            {
+                localScore = SCORE_LOCAL_UNFOCUSED;
+                debounce = LOW_INTENT_DEBOUNCE;
+                reason = "focused low-intent sustained";
+            }
+            else
+            {
+                localScore = 0;
+                debounce = std::chrono::milliseconds{0};
+                reason = "low-intent background ping";
+            }
+        }
+        else if (ctx.hasFocusTracking)
+        {
+            if (ctx.isFocusedWindow)
+            {
+                if (userActive)
+                {
+                    localScore = (ctx.intent == StreamIntent::High) ? SCORE_LOCAL_HIGH : SCORE_LOCAL_FOCUSED;
+                    debounce = (ctx.intent == StreamIntent::High || remoteScore < SCORE_REMOTE_MEDIA)
+                                   ? FAST_DEBOUNCE
+                                   : FOCUSED_OVER_MEDIA_DEBOUNCE;
+                    reason = (ctx.intent == StreamIntent::High) ? "focused high-intent media" : "focused foreground audio";
+                }
+                else
+                {
+                    localScore = ctx.isConnected ? SCORE_LOCAL_UNFOCUSED : 0;
+                    debounce = LOW_INTENT_DEBOUNCE;
+                    reason = "focused audio while idle";
+                }
+            }
+            else
+            {
+                // Unfocused desktop apps NEVER cold-steal AirPods from another device;
+                // when already warm-connected they can only take over if remote is idle.
+                if (ctx.isConnected && userActive)
+                {
+                    localScore = SCORE_LOCAL_UNFOCUSED;
+                    debounce = UNFOCUSED_DEBOUNCE;
+                    reason = "unfocused audio while remote idle";
+                }
+                else
+                {
+                    localScore = 0;
+                    debounce = std::chrono::milliseconds{0};
+                    reason = "unfocused background window";
+                }
+            }
+        }
+        else
+        {
+            // No desktop focus tracking (e.g. SteamOS Game Mode or non-KWin Linux)
+            if (ctx.intent == StreamIntent::High && userActive)
+            {
+                localScore = SCORE_LOCAL_HIGH;
+                debounce = FAST_DEBOUNCE;
+                reason = "high-intent media";
+            }
+            else if (ctx.intent == StreamIntent::Normal && userActive)
+            {
+                localScore = SCORE_LOCAL_FOCUSED;
+                debounce = (remoteScore >= SCORE_REMOTE_MEDIA) ? REMOTE_MEDIA_NORMAL_DEBOUNCE : FAST_DEBOUNCE;
+                reason = (remoteScore >= SCORE_REMOTE_MEDIA) ? "normal stream over remote media" : "normal stream";
+            }
+            else
+            {
+                localScore = 0;
+                debounce = std::chrono::milliseconds{0};
+                reason = "idle or low-confidence stream";
+            }
         }
 
-        return {true, FAST_DEBOUNCE, "high-intent stream"};
+        const bool allowed = (localScore > remoteScore);
+        if (!allowed && ctx.remoteCallActive)
+            reason = "remote call/VoIP latch active";
+        else if (!allowed && remoteScore >= SCORE_REMOTE_MEDIA && localScore > 0)
+            reason = "remote media outscores local stream";
+
+        return {allowed, localScore, remoteScore, debounce, reason};
     }
 
     std::string AutoSwitchPolicy::SerializePeerSyncPacket(const PeerSyncPacket& pkt)

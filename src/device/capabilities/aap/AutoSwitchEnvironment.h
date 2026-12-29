@@ -47,6 +47,10 @@ namespace MagicPodsCore
 
         bool IsScreenLocked() const { return _screenLocked.load(); }
         std::optional<uint32_t> GetSessionIdleSeconds();
+        bool HasFocusTracking() const { return _kwinFocusActive.load(); }
+        bool IsSteamOsGameMode() const { return _steamOsGameMode; }
+        bool IsStreamInFocusedWindow(const SinkInputInfo& info) const;
+        static bool IsSteamGameProcess(int pid);
 
         void ShowSwitchedNotification(const std::string& deviceName);
         void BroadcastPeerHello(const std::string& extraPeersCsv = {});
@@ -65,6 +69,13 @@ namespace MagicPodsCore
         std::atomic<bool> _screenSaverAvailable{true};
         std::atomic<bool> _screenSaverIdleSupported{true};
         std::atomic<bool> _notificationsAvailable{true};
+        std::atomic<bool> _kwinFocusActive{false};
+        bool _steamOsGameMode{false};
+        std::string _kwinScriptPath{};
+        mutable std::mutex _focusMutex{};
+        int _focusedPid{0};
+        std::string _focusedClass{};
+        std::string _focusedName{};
 
         // Zero-dependency Wayland ext_idle_notifier_v1 watcher (works on KDE Plasma 6 / GNOME / wlroots Wayland)
         std::atomic<bool> _waylandStop{false};
@@ -74,8 +85,9 @@ namespace MagicPodsCore
         bool _waylandIsIdle{false};
         std::chrono::steady_clock::time_point _waylandIdleSince{};
 
-        // Dedicated session bus for async signal watching (ActiveChanged + ActionInvoked)
+        // Dedicated session bus for async signal watching (ActiveChanged + ActionInvoked + KWin Focus)
         std::unique_ptr<sdbus::IConnection> _watchBus{};
+        std::unique_ptr<sdbus::IObject> _focusObject{};
         sdbus::Slot _screenSaverSlot{};
         sdbus::Slot _notificationActionSlot{};
 
@@ -93,6 +105,8 @@ namespace MagicPodsCore
 
         bool EnsureCallBusLocked();
         void StartSessionWatchers();
+        void StartKwinFocusWatcher();
+        void StopKwinFocusWatcher();
         void StartWaylandIdleWatcher();
         void StopWaylandIdleWatcher();
         void WaylandIdleLoop();

@@ -21,6 +21,7 @@ namespace MagicPodsCore{
     struct SinkInputInfo {
         uint32_t index{PA_INVALID_INDEX};
         uint32_t sink{PA_INVALID_INDEX};
+        int processId{0};
         bool hasClient{true};
         bool corked{true};
         bool muted{false};

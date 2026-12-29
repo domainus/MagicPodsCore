@@ -26,6 +26,8 @@ namespace MagicPodsCore
         constexpr unsigned char CTRL_OWNS_CONNECTION = 0x06;
         constexpr uint32_t MPRIS_SYNTHETIC_STREAM = 0xFFFFFFFFu;
         constexpr uint32_t PEAK_AUDIBLE_SYNTHETIC_STREAM = 0xFFFFFFFEu;
+        constexpr std::chrono::seconds REMOTE_CALL_LATCH_DURATION{30};
+        constexpr std::chrono::seconds UNDO_HOLD_COOLDOWN{600};
 
         std::string ToUpperMac(std::string mac)
         {
@@ -377,6 +379,31 @@ namespace MagicPodsCore
         device.SaveSettingBool("auto_switch_pause_on_takeover", settings.pauseOnExternalTakeover);
         device.SaveSettingInt("auto_switch_release_on_idle", settings.releaseOnIdleSeconds);
         device.SetAutoSwitchYieldEnabled(settings.enabled);
+    }
+
+    void AapAutoSwitchCapability::LatchRemoteCall(const char* source)
+    {
+        const auto until = std::chrono::steady_clock::now() + REMOTE_CALL_LATCH_DURATION;
+        bool newlyLatched = false;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            newlyLatched = (std::chrono::steady_clock::now() >= _remoteCallLatchUntil);
+            if (until > _remoteCallLatchUntil)
+                _remoteCallLatchUntil = until;
+        }
+        if (newlyLatched)
+        {
+            Logger::Info("%s: latched 30s remote call/VoIP protection (%s)",
+                         device.GetName().c_str(), source);
+        }
+    }
+
+    bool AapAutoSwitchCapability::IsRemoteCallLatchActive() const
+    {
+        if (device.IsBleCallLatchActive(REMOTE_CALL_LATCH_DURATION))
+            return true;
+        std::lock_guard<std::mutex> lock(_mutex);
+        return std::chrono::steady_clock::now() < _remoteCallLatchUntil;
     }
 
     nlohmann::json AapAutoSwitchCapability::CreateJsonBody()
@@ -809,6 +836,8 @@ namespace MagicPodsCore
                 return;
             }
             _remoteAudioSourceType.store(type);
+            if (type == 1)
+                LatchRemoteCall("TiPi AudioSource type=1");
             if (!selfMac.empty() && mac != selfMac)
             {
                 if (device.IsTakeoverInProgress() && type != 1)
@@ -859,6 +888,10 @@ namespace MagicPodsCore
                 isLinuxPeer = _linuxPeers.find(senderMac) != _linuxPeers.end();
             }
 
+            if (AutoSwitchPolicy::IsRemoteVoipApp(printable))
+            {
+                LatchRemoteCall("TiPi remote VoIP app");
+            }
             if (printable.find("hostStreamingState") != std::string::npos)
             {
                 if (printable.find("YES") != std::string::npos &&
@@ -1029,23 +1062,81 @@ namespace MagicPodsCore
         TakeoverPolicyContext ctx{};
         ctx.intent = ResolveStreamIntent(streamIndex);
         ctx.isConnected = isConnected;
+        ctx.isMprisPlay = (streamIndex == MPRIS_SYNTHETIC_STREAM);
         ctx.screenLocked = _env && _env->IsScreenLocked();
         ctx.idleSeconds = _env ? _env->GetSessionIdleSeconds() : std::nullopt;
         ctx.inCaseFresh = device.IsBleInCaseFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
 
+        auto audioClient = device.GetAudioClient();
+        if (ctx.isMprisPlay)
+        {
+            ctx.hasFocusTracking = _env && _env->HasFocusTracking();
+            ctx.isFocusedWindow = true;
+        }
+        else if (streamIndex == PEAK_AUDIBLE_SYNTHETIC_STREAM)
+        {
+            ctx.hasFocusTracking = _env && (_env->HasFocusTracking() || _env->IsSteamOsGameMode());
+            if (auto mc = device.GetMediaController(); mc && mc->IsAnyPlayerPlaying())
+            {
+                ctx.isMprisPlay = true;
+                ctx.isFocusedWindow = true;
+            }
+            else if (audioClient)
+            {
+                for (const auto& s : audioClient->GetActiveTriggerStreams())
+                {
+                    if (AutoSwitchPolicy::IsLocalCallStream(s))
+                        ctx.isLocalCall = true;
+                    if (AutoSwitchEnvironment::IsSteamGameProcess(s.processId))
+                        ctx.isSteamGame = true;
+                    if (_env && _env->HasFocusTracking() && _env->IsStreamInFocusedWindow(s))
+                        ctx.isFocusedWindow = true;
+                }
+            }
+        }
+        else if (audioClient)
+        {
+            if (auto info = audioClient->GetSinkInputInfo(streamIndex); info.has_value())
+            {
+                ctx.isLocalCall = AutoSwitchPolicy::IsLocalCallStream(*info);
+                ctx.isSteamGame = AutoSwitchEnvironment::IsSteamGameProcess(info->processId);
+                if (_env && _env->HasFocusTracking())
+                {
+                    ctx.hasFocusTracking = true;
+                    ctx.isFocusedWindow = _env->IsStreamInFocusedWindow(*info);
+                }
+                else if (_env && _env->IsSteamOsGameMode())
+                {
+                    // On SteamOS Game Mode, treat running Steam games as focused and other helpers as unfocused.
+                    ctx.hasFocusTracking = true;
+                    ctx.isFocusedWindow = ctx.isSteamGame || ctx.isLocalCall;
+                }
+            }
+        }
+
         const auto bleState = device.GetFreshBleConnectionState(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
         const bool bleCall = bleState.has_value() && bleState->second >= 2;
         const bool bleMedia = bleState.has_value() && bleState->second == 1;
+        const bool callLatch = IsRemoteCallLatchActive();
+        const bool notOwnedHere = !_ownsConnection.load();
+
+        bool hasConnectedPeers = false;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            hasConnectedPeers = !_connectedPeers.empty();
+        }
+
         if (isConnected)
         {
             const uint8_t srcType = _remoteAudioSourceType.load();
-            const bool notOwnedHere = !_ownsConnection.load();
-            ctx.remoteCallActive = (srcType == 1) || (notOwnedHere && bleCall);
+            ctx.remoteConnected = hasConnectedPeers;
+            ctx.remoteCallActive = (srcType == 1) || (notOwnedHere && (bleCall || callLatch));
             ctx.remoteMediaActive = (srcType == 2) || _remotePeerStreaming.load() || (notOwnedHere && bleMedia);
         }
         else
         {
-            ctx.remoteCallActive = bleCall;
+            ctx.remoteConnected = bleState.has_value() && bleState->first > 0;
+            ctx.remoteCallActive = bleCall || callLatch;
             ctx.remoteMediaActive = bleMedia;
         }
 
@@ -1061,10 +1152,11 @@ namespace MagicPodsCore
         const auto decision = EvaluateStreamPolicy(streamIndex, isConnected);
         if (!decision.allowed)
         {
-            Logger::Info("%s: autoSwitch blocked stream %u (intent=%s, reason=%s)",
+            Logger::Info("%s: autoSwitch blocked stream %u (local=%d, remote=%d, reason=%s)",
                          device.GetName().c_str(),
                          streamIndex,
-                         AutoSwitchPolicy::StreamIntentToString(ResolveStreamIntent(streamIndex)),
+                         decision.localScore,
+                         decision.remoteScore,
                          decision.reason);
             return;
         }
@@ -1132,10 +1224,11 @@ namespace MagicPodsCore
         const auto policyDecision = EvaluateStreamPolicy(streamIndex, isConnected);
         if (!policyDecision.allowed)
         {
-            Logger::Info("%s: autoSwitch blocked stream %u after debounce (intent=%s, reason=%s)",
+            Logger::Info("%s: autoSwitch blocked stream %u after debounce (local=%d, remote=%d, reason=%s)",
                          device.GetName().c_str(),
                          streamIndex,
-                         AutoSwitchPolicy::StreamIntentToString(ResolveStreamIntent(streamIndex)),
+                         policyDecision.localScore,
+                         policyDecision.remoteScore,
                          policyDecision.reason);
             return;
         }
@@ -1276,14 +1369,14 @@ namespace MagicPodsCore
 
     void AapAutoSwitchCapability::OnUndoTakeoverRequested()
     {
-        Logger::Info("%s: user clicked Switch Back undo notification, yielding audio back to ecosystem",
+        Logger::Info("%s: user clicked Switch Back undo notification, holding off autoSwitch for 10m",
                      device.GetName().c_str());
         _ownsConnection.store(false);
         CancelIdleRelease();
         CancelIdleOwnershipRelease();
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            _stateMachine.ApplyCooldown(std::chrono::seconds(15), AapAutoSwitchStateMachine::Clock::now());
+            _stateMachine.ApplyCooldown(UNDO_HOLD_COOLDOWN, AapAutoSwitchStateMachine::Clock::now());
             ++_debounceGeneration;
         }
 

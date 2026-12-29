@@ -153,11 +153,14 @@ namespace MagicPodsCore
         bool changed = false;
         {
             std::lock_guard<std::mutex> lock(_blePresenceMutex);
+            const auto now = std::chrono::steady_clock::now();
             changed = (_bleConnStateLastSeen.time_since_epoch().count() == 0) ||
                       (_bleHostCount != hostCount) || (_bleAudioState != audioState);
             _bleHostCount = hostCount;
             _bleAudioState = audioState;
-            _bleConnStateLastSeen = std::chrono::steady_clock::now();
+            _bleConnStateLastSeen = now;
+            if (audioState >= 2)
+                _bleLastCallAt = now;
         }
         if (changed)
             Logger::Info("%s: BLE connection state updated: hosts=%u audioState=%u",
@@ -172,6 +175,14 @@ namespace MagicPodsCore
         if ((std::chrono::steady_clock::now() - _bleConnStateLastSeen) > maxAge)
             return std::nullopt;
         return std::make_pair(_bleHostCount, _bleAudioState);
+    }
+
+    bool AapDevice::IsBleCallLatchActive(std::chrono::seconds latchDuration) const
+    {
+        std::lock_guard<std::mutex> lock(_blePresenceMutex);
+        if (_bleLastCallAt.time_since_epoch().count() == 0)
+            return false;
+        return (std::chrono::steady_clock::now() - _bleLastCallAt) <= latchDuration;
     }
 
     void AapDevice::SetAutoSwitchYieldEnabled(bool enabled)

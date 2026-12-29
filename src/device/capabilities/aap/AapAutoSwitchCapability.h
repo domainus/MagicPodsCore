@@ -81,6 +81,7 @@ namespace MagicPodsCore
         std::atomic<bool> _ownsConnection{false};
         std::atomic<uint8_t> _remoteAudioSourceType{0};
         std::atomic<bool> _remotePeerStreaming{false};
+        std::chrono::steady_clock::time_point _remoteCallLatchUntil{};
         std::atomic<bool> _systemPowerTransition{false};
         std::unique_ptr<sdbus::IConnection> _systemBus{};
         sdbus::Slot _prepareForSleepSlot{};
@@ -102,6 +103,8 @@ namespace MagicPodsCore
         AapAutoSwitchSettings LoadSettings() const;
         std::string LoadExtraPeersCsv() const;
         void SaveSettings(const AapAutoSwitchSettings& settings);
+        void LatchRemoteCall(const char* source);
+        bool IsRemoteCallLatchActive() const;
         StreamIntent ResolveStreamIntent(uint32_t streamIndex) const;
         TakeoverPolicyDecision EvaluateStreamPolicy(uint32_t streamIndex, bool isConnected) const;
         void TriggerStreamEvaluation(uint32_t streamIndex);
