@@ -68,8 +68,8 @@ namespace MagicPodsCore
     bool AutoSwitchPolicy::IsRemoteVoipApp(const std::string& printableTiPiText)
     {
         const std::string lower = ToLowerCopy(printableTiPiText);
-        if (lower.find("otherdeviceaudiocategory1") != std::string::npos)
-            return true;
+        // Note: otherDeviceAudioCategory=1 is macOS/iOS normal playback category (e.g. browsers/media),
+        // NOT exclusively calls/VoIP, so match actual call/VoIP bundle identifiers only.
         return ContainsAny(lower, {
             "microsoft.teams", "us.zoom.", "facetime", "callservicesd",
             "incallservice", "webex", "google.meet", "com.skype", "huddle", "ringcentral"

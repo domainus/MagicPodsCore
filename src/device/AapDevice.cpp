@@ -159,7 +159,7 @@ namespace MagicPodsCore
             _bleHostCount = hostCount;
             _bleAudioState = audioState;
             _bleConnStateLastSeen = now;
-            if (audioState >= 2)
+            if (audioState >= 3)
                 _bleLastCallAt = now;
         }
         if (changed)
@@ -179,10 +179,34 @@ namespace MagicPodsCore
 
     bool AapDevice::IsBleCallLatchActive(std::chrono::seconds latchDuration) const
     {
+        return GetBleCallLatchRemaining(latchDuration, std::chrono::seconds{3}).count() > 0;
+    }
+
+    std::chrono::milliseconds AapDevice::GetBleCallLatchRemaining(
+        std::chrono::seconds activeDuration,
+        std::chrono::seconds postCallGrace) const
+    {
         std::lock_guard<std::mutex> lock(_blePresenceMutex);
         if (_bleLastCallAt.time_since_epoch().count() == 0)
-            return false;
-        return (std::chrono::steady_clock::now() - _bleLastCallAt) <= latchDuration;
+            return std::chrono::milliseconds{0};
+
+        const auto now = std::chrono::steady_clock::now();
+        // If a fresh BLE advertisement explicitly reports Idle (0) or Music (1),
+        // don't keep blocking for the full call latch — shrink to a short post-call grace window.
+        const bool freshNonCall =
+            (_bleConnStateLastSeen.time_since_epoch().count() != 0) &&
+            (_bleConnStateLastSeen >= _bleLastCallAt) &&
+            (_bleAudioState < 3) &&
+            ((now - _bleConnStateLastSeen) <= std::chrono::seconds{15});
+
+        const auto effectiveDuration = freshNonCall
+            ? std::min(activeDuration, postCallGrace)
+            : activeDuration;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - _bleLastCallAt);
+        const auto limit = std::chrono::duration_cast<std::chrono::milliseconds>(effectiveDuration);
+        if (elapsed >= limit)
+            return std::chrono::milliseconds{0};
+        return limit - elapsed;
     }
 
     void AapDevice::SetAutoSwitchYieldEnabled(bool enabled)

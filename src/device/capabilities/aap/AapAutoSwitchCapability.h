@@ -82,12 +82,14 @@ namespace MagicPodsCore
         std::atomic<uint8_t> _remoteAudioSourceType{0};
         std::atomic<bool> _remotePeerStreaming{false};
         std::chrono::steady_clock::time_point _remoteCallLatchUntil{};
+        std::chrono::steady_clock::time_point _lastTakeoverFinishedAt{};
         std::atomic<bool> _systemPowerTransition{false};
         std::unique_ptr<sdbus::IConnection> _systemBus{};
         sdbus::Slot _prepareForSleepSlot{};
         sdbus::Slot _prepareForShutdownSlot{};
         std::unique_ptr<AutoSwitchEnvironment> _env{};
         std::atomic<uint64_t> _debounceGeneration{0};
+        std::atomic<uint64_t> _latchRetryGeneration{0};
         std::atomic<uint64_t> _idleGeneration{0};
         std::atomic<uint64_t> _ownershipIdleGeneration{0};
         std::atomic<uint64_t> _tipiInitGeneration{0};
@@ -105,6 +107,8 @@ namespace MagicPodsCore
         void SaveSettings(const AapAutoSwitchSettings& settings);
         void LatchRemoteCall(const char* source);
         bool IsRemoteCallLatchActive() const;
+        std::chrono::milliseconds GetRemoteCallLatchRemaining() const;
+        void ScheduleLatchRetry(uint32_t streamIndex, std::chrono::milliseconds delay);
         StreamIntent ResolveStreamIntent(uint32_t streamIndex) const;
         TakeoverPolicyDecision EvaluateStreamPolicy(uint32_t streamIndex, bool isConnected) const;
         void TriggerStreamEvaluation(uint32_t streamIndex);

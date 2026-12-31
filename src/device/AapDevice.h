@@ -94,6 +94,9 @@ namespace MagicPodsCore
         void UpdateBleConnectionState(uint8_t hostCount, uint8_t audioState);
         std::optional<std::pair<uint8_t, uint8_t>> GetFreshBleConnectionState(std::chrono::seconds maxAge) const;
         bool IsBleCallLatchActive(std::chrono::seconds latchDuration) const;
+        std::chrono::milliseconds GetBleCallLatchRemaining(
+            std::chrono::seconds activeDuration,
+            std::chrono::seconds postCallGrace) const;
         void SetAutoSwitchYieldEnabled(bool enabled);
         void SetHeadTrackingActive(bool active);
         bool IsHeadTrackingActive() const { return _headTrackingActive.load(); }

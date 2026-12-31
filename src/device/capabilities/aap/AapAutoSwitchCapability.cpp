@@ -26,7 +26,9 @@ namespace MagicPodsCore
         constexpr unsigned char CTRL_OWNS_CONNECTION = 0x06;
         constexpr uint32_t MPRIS_SYNTHETIC_STREAM = 0xFFFFFFFFu;
         constexpr uint32_t PEAK_AUDIBLE_SYNTHETIC_STREAM = 0xFFFFFFFEu;
-        constexpr std::chrono::seconds REMOTE_CALL_LATCH_DURATION{30};
+        constexpr std::chrono::seconds REMOTE_CALL_LATCH_DURATION{10};
+        constexpr std::chrono::seconds BLE_CALL_LATCH_DURATION{8};
+        constexpr std::chrono::seconds BLE_POST_CALL_GRACE{3};
         constexpr std::chrono::seconds UNDO_HOLD_COOLDOWN{600};
 
         std::string ToUpperMac(std::string mac)
@@ -393,17 +395,41 @@ namespace MagicPodsCore
         }
         if (newlyLatched)
         {
-            Logger::Info("%s: latched 30s remote call/VoIP protection (%s)",
-                         device.GetName().c_str(), source);
+            Logger::Info("%s: latched %llds remote call/VoIP protection (%s)",
+                         device.GetName().c_str(),
+                         static_cast<long long>(REMOTE_CALL_LATCH_DURATION.count()),
+                         source);
         }
+    }
+
+    std::chrono::milliseconds AapAutoSwitchCapability::GetRemoteCallLatchRemaining() const
+    {
+        auto remaining = device.GetBleCallLatchRemaining(BLE_CALL_LATCH_DURATION, BLE_POST_CALL_GRACE);
+
+        // If fresh BLE explicitly reports Idle (audioState == 0), allow the TiPi VoIP latch
+        // to expire after the short post-call grace window instead of blocking local playback.
+        const auto bleState = device.GetFreshBleConnectionState(std::chrono::seconds{10});
+        const bool bleExplicitlyIdle = bleState.has_value() && bleState->second == 0;
+
+        std::lock_guard<std::mutex> lock(_mutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (now < _remoteCallLatchUntil)
+        {
+            auto tipiRem = std::chrono::duration_cast<std::chrono::milliseconds>(_remoteCallLatchUntil - now);
+            if (bleExplicitlyIdle)
+            {
+                const auto grace = std::chrono::duration_cast<std::chrono::milliseconds>(BLE_POST_CALL_GRACE);
+                tipiRem = std::min(tipiRem, grace);
+            }
+            if (tipiRem > remaining)
+                remaining = tipiRem;
+        }
+        return remaining;
     }
 
     bool AapAutoSwitchCapability::IsRemoteCallLatchActive() const
     {
-        if (device.IsBleCallLatchActive(REMOTE_CALL_LATCH_DURATION))
-            return true;
-        std::lock_guard<std::mutex> lock(_mutex);
-        return std::chrono::steady_clock::now() < _remoteCallLatchUntil;
+        return GetRemoteCallLatchRemaining().count() > 0;
     }
 
     nlohmann::json AapAutoSwitchCapability::CreateJsonBody()
@@ -840,9 +866,18 @@ namespace MagicPodsCore
                 LatchRemoteCall("TiPi AudioSource type=1");
             if (!selfMac.empty() && mac != selfMac)
             {
-                if (device.IsTakeoverInProgress() && type != 1)
+                bool inPostTakeoverGrace = false;
                 {
-                    Logger::Info("%s: ignoring initial/stale AudioSource from %s (type=%u) while local takeover is in progress",
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    if (_lastTakeoverFinishedAt.time_since_epoch().count() != 0)
+                    {
+                        inPostTakeoverGrace =
+                            (std::chrono::steady_clock::now() - _lastTakeoverFinishedAt) < std::chrono::seconds{4};
+                    }
+                }
+                if ((device.IsTakeoverInProgress() || inPostTakeoverGrace) && type != 1)
+                {
+                    Logger::Info("%s: ignoring initial/stale AudioSource from %s (type=%u) during/after local takeover",
                                  device.GetName().c_str(), mac.c_str(), static_cast<unsigned>(type));
                     return;
                 }
@@ -888,7 +923,12 @@ namespace MagicPodsCore
                 isLinuxPeer = _linuxPeers.find(senderMac) != _linuxPeers.end();
             }
 
-            if (AutoSwitchPolicy::IsRemoteVoipApp(printable))
+            const bool peerExplicitlyNotStreaming =
+                (printable.find("hostStreamingState") != std::string::npos) &&
+                (printable.find("NO") != std::string::npos) &&
+                (printable.find("YES") == std::string::npos);
+
+            if (!peerExplicitlyNotStreaming && AutoSwitchPolicy::IsRemoteVoipApp(printable))
             {
                 LatchRemoteCall("TiPi remote VoIP app");
             }
@@ -1115,8 +1155,12 @@ namespace MagicPodsCore
         }
 
         const auto bleState = device.GetFreshBleConnectionState(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
-        const bool bleCall = bleState.has_value() && bleState->second >= 2;
-        const bool bleMedia = bleState.has_value() && bleState->second == 1;
+        // On AirPods Pro 3 / H2, BLE byte 10 bits [1:0] == 2 is broadcast continuously during normal
+        // connected/media states (not only HFP calls). Only treat state 3 (ringing/call) as a BLE call,
+        // and treat states 1 and 2 as remote media so focused local video/games (local=85 > remote=70)
+        // can seamlessly take over while unfocused background tabs stay blocked.
+        const bool bleCall = bleState.has_value() && bleState->second >= 3;
+        const bool bleMedia = bleState.has_value() && (bleState->second == 1 || bleState->second == 2);
         const bool callLatch = IsRemoteCallLatchActive();
         const bool notOwnedHere = !_ownsConnection.load();
 
@@ -1158,9 +1202,20 @@ namespace MagicPodsCore
                          decision.localScore,
                          decision.remoteScore,
                          decision.reason);
+            if (decision.localScore > 0 &&
+                std::string_view(decision.reason) == "remote call/VoIP latch active")
+            {
+                auto rem = GetRemoteCallLatchRemaining();
+                auto retryDelay = std::clamp(
+                    rem + std::chrono::milliseconds{400},
+                    std::chrono::milliseconds{1000},
+                    std::chrono::milliseconds{11000});
+                ScheduleLatchRetry(streamIndex, retryDelay);
+            }
             return;
         }
 
+        _latchRetryGeneration.fetch_add(1);
         CancelIdleRelease();
         CancelIdleOwnershipRelease();
         uint64_t gen = 0;
@@ -1170,6 +1225,43 @@ namespace MagicPodsCore
             gen = ++_debounceGeneration;
         }
         ScheduleEvaluationAfterDebounce(gen, streamIndex, decision.requiredDebounce);
+    }
+
+    void AapAutoSwitchCapability::ScheduleLatchRetry(
+        uint32_t streamIndex,
+        std::chrono::milliseconds delay)
+    {
+        const uint64_t gen = ++_latchRetryGeneration;
+        std::weak_ptr<Device> weakDevice = device.weak_from_this();
+        std::thread([this, weakDevice, gen, streamIndex, delay]() {
+            std::this_thread::sleep_for(delay);
+            auto locked = weakDevice.lock();
+            if (!locked)
+                return;
+            if (_latchRetryGeneration.load() != gen)
+                return;
+            if (!LoadSettings().enabled || _systemPowerTransition.load())
+                return;
+
+            auto audioClient = device.GetAudioClient();
+            auto mediaController = device.GetMediaController();
+            bool stillActive = false;
+            if (streamIndex == MPRIS_SYNTHETIC_STREAM)
+                stillActive = mediaController && mediaController->IsAnyPlayerPlaying();
+            else if (streamIndex == PEAK_AUDIBLE_SYNTHETIC_STREAM)
+                stillActive = audioClient && audioClient->IsOutputAudible();
+            else
+                stillActive = audioClient && audioClient->IsTriggerStreamActive(streamIndex);
+
+            if (!stillActive)
+                return;
+            if (IsRemoteCallLatchActive())
+                return;
+
+            Logger::Info("%s: retrying stream %u after remote call/VoIP latch cleared",
+                         device.GetName().c_str(), streamIndex);
+            TriggerStreamEvaluation(streamIndex);
+        }).detach();
     }
 
     void AapAutoSwitchCapability::ScheduleEvaluationAfterDebounce(
@@ -1317,6 +1409,8 @@ namespace MagicPodsCore
                 _ownsConnection.store(false);
             {
                 std::lock_guard<std::mutex> lock(_mutex);
+                if (succeeded)
+                    _lastTakeoverFinishedAt = std::chrono::steady_clock::now();
                 _stateMachine.OnTakeoverAttemptFinished(succeeded, AapAutoSwitchStateMachine::Clock::now());
             }
             if (succeeded && _env)
