@@ -1208,10 +1208,51 @@ bool TestsAapBle::TestAutoSwitchIntentAndPolicy()
     if (overCall.allowed || overCall.remoteScore != AutoSwitchPolicy::SCORE_REMOTE_CALL)
         return false;
 
-    // Teams / VoIP TiPi detection
-    if (!AutoSwitchPolicy::IsRemoteVoipApp("JplayingApp_com.microsoft.teams2.modulehostRhostStreamingStateBNO") ||
-        !AutoSwitchPolicy::IsRemoteVoipApp("XotherDeviceAudioCategory1") ||
+    // Teams / VoIP TiPi detection (regression: macOS normal playback category otherDeviceAudioCategory1
+    // with com.ardia.browser / com.vorssaint.utils MUST NOT trigger a false-positive VoIP lockout!)
+    if (!AutoSwitchPolicy::IsRemoteVoipApp("JplayingApp_com.microsoft.teams2.modulehostRhostStreamingStateCYES") ||
+        !AutoSwitchPolicy::IsRemoteVoipApp("JplayingApp_us.zoom.xosRhostStreamingStateCYES") ||
+        AutoSwitchPolicy::IsRemoteVoipApp("JplayingAppQcom.ardia.browserRhostStreamingStateBNOIbtAddressQFC:B2:14:98:C2:A5FbtNameCMacXotherDeviceAudioCategory1") ||
+        AutoSwitchPolicy::IsRemoteVoipApp("JplayingAppScom.vorssaint.utilsRhostStreamingStateCYESXotherDeviceAudioCategory1") ||
         AutoSwitchPolicy::IsRemoteVoipApp("JplayingApp_com.google.ios.youtubeRhostStreamingStateCYES"))
+    {
+        return false;
+    }
+
+    // TiPi peer idleTime parsing + deep-idle remote score reduction
+    if (AutoSwitchPolicy::ParseTipiPeerIdleSeconds("HidleTime 120 GnewTipi") != std::optional<uint32_t>{120u} ||
+        AutoSwitchPolicy::ParseTipiPeerIdleSeconds("HidleTime GnewTipi").has_value())
+    {
+        return false;
+    }
+    ctx = {};
+    ctx.hasFocusTracking = true;
+    ctx.isFocusedWindow = true;
+    ctx.intent = StreamIntent::Normal;
+    ctx.isConnected = false;
+    ctx.idleSeconds = 0;
+    ctx.remoteConnected = true;
+    ctx.remoteIdleSeconds = 120;
+    auto overDeepIdle = AutoSwitchPolicy::Evaluate(ctx);
+    if (!overDeepIdle.allowed || overDeepIdle.remoteScore != AutoSwitchPolicy::SCORE_REMOTE_DEEP_IDLE ||
+        overDeepIdle.requiredDebounce != AutoSwitchPolicy::FAST_DEBOUNCE)
+    {
+        return false;
+    }
+
+    // AirPods Pro 3 BLE audioState=2 (remoteMedia=70) allows focused high-intent video (85 > 70)
+    ctx = {};
+    ctx.hasFocusTracking = true;
+    ctx.isFocusedWindow = true;
+    ctx.isMprisPlay = true;
+    ctx.isConnected = false;
+    ctx.idleSeconds = 0;
+    ctx.remoteConnected = true;
+    ctx.remoteMediaActive = true;
+    ctx.remoteCallActive = false;
+    auto videoOverBleState2 = AutoSwitchPolicy::Evaluate(ctx);
+    if (!videoOverBleState2.allowed || videoOverBleState2.localScore != AutoSwitchPolicy::SCORE_LOCAL_HIGH ||
+        videoOverBleState2.remoteScore != AutoSwitchPolicy::SCORE_REMOTE_MEDIA)
     {
         return false;
     }

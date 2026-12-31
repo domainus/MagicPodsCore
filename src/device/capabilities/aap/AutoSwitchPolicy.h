@@ -31,6 +31,7 @@ namespace MagicPodsCore
         bool isLocalCall{false};
         bool screenLocked{false};
         std::optional<uint32_t> idleSeconds{};
+        std::optional<uint32_t> remoteIdleSeconds{};
         bool remoteConnected{false};
         bool remoteMediaActive{false};
         bool remoteCallActive{false};
@@ -63,6 +64,8 @@ namespace MagicPodsCore
         static constexpr int SCORE_REMOTE_CALL = 100;
         static constexpr int SCORE_REMOTE_MEDIA = 70;
         static constexpr int SCORE_REMOTE_IDLE = 20;
+        static constexpr int SCORE_REMOTE_DEEP_IDLE = 10;
+        static constexpr uint32_t REMOTE_DEEP_IDLE_SECONDS = 60;
 
         static constexpr int SCORE_LOCAL_HIGH = 85;
         static constexpr int SCORE_LOCAL_FOCUSED = 75;
@@ -77,6 +80,7 @@ namespace MagicPodsCore
         static StreamIntent ClassifyStreamIntent(const SinkInputInfo& info);
         static bool IsLocalCallStream(const SinkInputInfo& info);
         static bool IsRemoteVoipApp(const std::string& printableTiPiText);
+        static std::optional<uint32_t> ParseTipiPeerIdleSeconds(const std::string& printableTiPiText);
         static const char* StreamIntentToString(StreamIntent intent);
         static TakeoverPolicyDecision Evaluate(const TakeoverPolicyContext& ctx);
 

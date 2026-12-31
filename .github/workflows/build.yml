@@ -35,11 +35,13 @@ jobs:
             set +e
             ./build-test/magicpodscore --test > /tmp/tests.out 2>&1
             set -e
-            grep -E "TestBleInEarDetection|TestAutoSwitchStreamFilter|TestAutoSwitchStateMachine|TestAutoSwitchTipiPackets" /tmp/tests.out
+            grep -E "TestBleInEarDetection|TestAutoSwitchStreamFilter|TestAutoSwitchStateMachine|TestAutoSwitchTipiPackets|TestAutoSwitchIntentAndPolicy|TestAutoSwitchPeerSyncPacket" /tmp/tests.out
             grep -q "TestBleInEarDetection.*: PASS" /tmp/tests.out
             grep -q "TestAutoSwitchStreamFilter.*: PASS" /tmp/tests.out
             grep -q "TestAutoSwitchStateMachine.*: PASS" /tmp/tests.out
             grep -q "TestAutoSwitchTipiPackets.*: PASS" /tmp/tests.out
+            grep -q "TestAutoSwitchIntentAndPolicy.*: PASS" /tmp/tests.out
+            grep -q "TestAutoSwitchPeerSyncPacket.*: PASS" /tmp/tests.out
           '
 
       - name: Upload magicpodscore artifact

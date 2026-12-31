@@ -34,6 +34,7 @@ namespace MagicPodsCore
         struct Callbacks
         {
             std::function<void(bool locked)> onScreenLockChanged{};
+            std::function<void()> onUserActivity{};
             std::function<void()> onUndoRequested{};
             std::function<void(const std::string& fromMac, const std::string& host)> onPeerDiscovered{};
             std::function<void(const std::string& fromMac, const std::string& host)> onPeerTakeover{};

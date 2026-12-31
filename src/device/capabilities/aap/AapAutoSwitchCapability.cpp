@@ -427,6 +427,12 @@ namespace MagicPodsCore
         return remaining;
     }
 
+    void AapAutoSwitchCapability::SetOwnsConnection(bool owns)
+    {
+        if (_ownsConnection.exchange(owns) != owns)
+            _onChanged.FireEvent(*this);
+    }
+
     bool AapAutoSwitchCapability::IsRemoteCallLatchActive() const
     {
         return GetRemoteCallLatchRemaining().count() > 0;
@@ -436,6 +442,8 @@ namespace MagicPodsCore
     {
         const auto settings = LoadSettings();
         auto bodyJson = nlohmann::json::object();
+        bodyJson["ownsConnection"] = _ownsConnection.load();
+        bodyJson["remoteCallActive"] = IsRemoteCallLatchActive();
         bodyJson["selected"] = nlohmann::json::object();
         bodyJson["selected"]["enabled"] = settings.enabled;
         bodyJson["selected"]["requireInEarBle"] = settings.requireInEarBle;
@@ -670,6 +678,7 @@ namespace MagicPodsCore
                          device.GetName().c_str(), kind);
             if (device.GetConnected() && _ownsConnection.exchange(false))
             {
+                _onChanged.FireEvent(*this);
                 device.SendRawData(BuildOwnsConnectionPacket(false));
             }
         }
@@ -693,6 +702,8 @@ namespace MagicPodsCore
             return;
 
         const bool previouslyOwned = _ownsConnection.exchange(false);
+        if (previouslyOwned)
+            _onChanged.FireEvent(*this);
         CancelIdleRelease();
         CancelIdleOwnershipRelease();
         {
@@ -932,6 +943,12 @@ namespace MagicPodsCore
             {
                 LatchRemoteCall("TiPi remote VoIP app");
             }
+            if (auto peerIdle = AutoSwitchPolicy::ParseTipiPeerIdleSeconds(printable); peerIdle.has_value())
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _remotePeerIdleSeconds = peerIdle;
+                _remotePeerIdleSeenAt = std::chrono::steady_clock::now();
+            }
             if (printable.find("hostStreamingState") != std::string::npos)
             {
                 if (printable.find("YES") != std::string::npos &&
@@ -1165,10 +1182,18 @@ namespace MagicPodsCore
         const bool notOwnedHere = !_ownsConnection.load();
 
         bool hasConnectedPeers = false;
+        std::optional<uint32_t> remoteIdleSeconds{};
         {
             std::lock_guard<std::mutex> lock(_mutex);
             hasConnectedPeers = !_connectedPeers.empty();
+            if (_remotePeerIdleSeconds.has_value() &&
+                _remotePeerIdleSeenAt.time_since_epoch().count() != 0 &&
+                (std::chrono::steady_clock::now() - _remotePeerIdleSeenAt) <= std::chrono::seconds{90})
+            {
+                remoteIdleSeconds = _remotePeerIdleSeconds;
+            }
         }
+        ctx.remoteIdleSeconds = remoteIdleSeconds;
 
         if (isConnected)
         {
@@ -1262,6 +1287,44 @@ namespace MagicPodsCore
                          device.GetName().c_str(), streamIndex);
             TriggerStreamEvaluation(streamIndex);
         }).detach();
+    }
+
+    void AapAutoSwitchCapability::TryPreWarmOnUserActivity()
+    {
+        const auto settings = LoadSettings();
+        if (!settings.enabled || _systemPowerTransition.load())
+            return;
+        if (device.GetConnected() || device.IsTakeoverInProgress())
+            return;
+        if (_env && _env->IsScreenLocked())
+            return;
+        if (IsRemoteCallLatchActive())
+            return;
+
+        // Only pre-warm when AirPods are out of case, in-ear, and have a free multipoint slot (hosts < 2)
+        // so we never evict another active host just because the user moved their mouse.
+        if (device.IsBleInCaseFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE))
+            return;
+        if (!device.IsBleInEarFresh(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE))
+            return;
+        const auto bleState = device.GetFreshBleConnectionState(AapAutoSwitchStateMachine::BLE_IN_EAR_MAX_AGE);
+        if (!bleState.has_value() || bleState->first >= 2 || bleState->second >= 3)
+            return;
+
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            if (_lastPreWarmAt.time_since_epoch().count() != 0 &&
+                (now - _lastPreWarmAt) < std::chrono::seconds{30})
+            {
+                return;
+            }
+            _lastPreWarmAt = now;
+        }
+
+        Logger::Info("%s: user activity detected with free multipoint slot (hosts=%u), pre-warming warm ACL+AAP link",
+                     device.GetName().c_str(), static_cast<unsigned>(bleState->first));
+        device.PreWarmMultipointAsync(false);
     }
 
     void AapAutoSwitchCapability::ScheduleEvaluationAfterDebounce(
@@ -1369,7 +1432,7 @@ namespace MagicPodsCore
                          device.GetName().c_str(), streamIndex, streamDesc.c_str(),
                          AutoSwitchPolicy::StreamIntentToString(ResolveStreamIntent(streamIndex)));
             CancelIdleOwnershipRelease();
-            _ownsConnection.store(true);
+            SetOwnsConnection(true);
             device.SendRawData(BuildOwnsConnectionPacket(true));
             NotifyPeersStreamingState(true);
             SendTipiShowUiToPeers();
@@ -1393,7 +1456,7 @@ namespace MagicPodsCore
                          device.GetName().c_str(), streamIndex, streamDesc.c_str(),
                          AutoSwitchPolicy::StreamIntentToString(ResolveStreamIntent(streamIndex)));
             CancelIdleOwnershipRelease();
-            _ownsConnection.store(true);
+            SetOwnsConnection(true);
             // Notify Linux LAN/NetBird peers immediately so any other Linux host vacates
             // multipoint slot 2 in <1 ms before BR/EDR paging begins.
             if (_env)
@@ -1406,7 +1469,7 @@ namespace MagicPodsCore
             if (!locked)
                 return;
             if (!succeeded && !device.GetConnected())
-                _ownsConnection.store(false);
+                SetOwnsConnection(false);
             {
                 std::lock_guard<std::mutex> lock(_mutex);
                 if (succeeded)
@@ -1559,7 +1622,7 @@ namespace MagicPodsCore
                 {
                     CancelIdleRelease();
                     CancelIdleOwnershipRelease();
-                    _ownsConnection.store(true);
+                    SetOwnsConnection(true);
                     Logger::Info("%s: output audible again after silence release, restoring AAP OwnsConnection=1 immediately",
                                  device.GetName().c_str());
                     device.SendRawData(BuildOwnsConnectionPacket(true));
@@ -1634,7 +1697,7 @@ namespace MagicPodsCore
         _externalTakeoverEventId = this->device.GetExternalTakeoverEvent().Subscribe(
             [this](size_t, bool)
             {
-                _ownsConnection.store(false);
+                SetOwnsConnection(false);
                 CancelIdleRelease();
                 CancelIdleOwnershipRelease();
                 {
@@ -1659,7 +1722,7 @@ namespace MagicPodsCore
                     auto audioClient = this->device.GetAudioClient();
                     const bool localActive = (audioClient && audioClient->HasActivePlayback()) ||
                                              this->device.IsTakeoverInProgress();
-                    _ownsConnection.store(localActive);
+                    SetOwnsConnection(localActive);
                     {
                         std::lock_guard<std::mutex> lock(_mutex);
                         _stateMachine.OnConnected();
@@ -1702,6 +1765,7 @@ namespace MagicPodsCore
 
         AutoSwitchEnvironment::Callbacks envCallbacks{};
         envCallbacks.onScreenLockChanged = [this](bool locked) { OnScreenLockChanged(locked); };
+        envCallbacks.onUserActivity = [this]() { TryPreWarmOnUserActivity(); };
         envCallbacks.onUndoRequested = [this]() { OnUndoTakeoverRequested(); };
         envCallbacks.onPeerDiscovered = [this](const std::string& fromMac, const std::string&) {
             if (fromMac.size() == 17)

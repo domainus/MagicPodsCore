@@ -76,6 +76,32 @@ namespace MagicPodsCore
         });
     }
 
+    std::optional<uint32_t> AutoSwitchPolicy::ParseTipiPeerIdleSeconds(const std::string& printableTiPiText)
+    {
+        const std::size_t pos = printableTiPiText.find("idleTime");
+        if (pos == std::string::npos)
+            return std::nullopt;
+        std::size_t i = pos + 8;
+        while (i < printableTiPiText.size() && !std::isdigit(static_cast<unsigned char>(printableTiPiText[i])))
+        {
+            // Stop scanning if we hit the next alphabetic key name before finding digits.
+            if (std::isalpha(static_cast<unsigned char>(printableTiPiText[i])))
+                return std::nullopt;
+            ++i;
+        }
+        if (i >= printableTiPiText.size())
+            return std::nullopt;
+        uint64_t value = 0;
+        while (i < printableTiPiText.size() && std::isdigit(static_cast<unsigned char>(printableTiPiText[i])))
+        {
+            value = value * 10 + static_cast<uint64_t>(printableTiPiText[i] - '0');
+            if (value > 86400)
+                return 86400u;
+            ++i;
+        }
+        return static_cast<uint32_t>(value);
+    }
+
     StreamIntent AutoSwitchPolicy::ClassifyStreamIntent(const SinkInputInfo& info)
     {
         const std::string role = ToLowerCopy(info.mediaRole);
@@ -154,7 +180,11 @@ namespace MagicPodsCore
         else if (ctx.remoteMediaActive)
             remoteScore = SCORE_REMOTE_MEDIA;
         else if (ctx.remoteConnected)
-            remoteScore = SCORE_REMOTE_IDLE;
+        {
+            remoteScore = (ctx.remoteIdleSeconds.has_value() && *ctx.remoteIdleSeconds >= REMOTE_DEEP_IDLE_SECONDS)
+                              ? SCORE_REMOTE_DEEP_IDLE
+                              : SCORE_REMOTE_IDLE;
+        }
 
         const bool userActive = !ctx.idleSeconds.has_value() ||
                                 (*ctx.idleSeconds < ACTIVE_INPUT_MAX_IDLE_SECONDS);

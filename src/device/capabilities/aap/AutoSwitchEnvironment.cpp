@@ -248,6 +248,8 @@ namespace MagicPodsCore
                         const bool prev = _screenLocked.exchange(locked);
                         if (prev != locked && _callbacks.onScreenLockChanged)
                             _callbacks.onScreenLockChanged(locked);
+                        if (prev && !locked && _callbacks.onUserActivity)
+                            _callbacks.onUserActivity();
                     }
                     catch (const sdbus::Error&)
                     {
@@ -467,16 +469,49 @@ namespace MagicPodsCore
             }
         }
 
-        // 2. Window class/name match against stream binary or app name (handles sandboxed/Flatpak/Wine).
-        const std::string bin = BasenameLower(info.processBinary);
-        const std::string app = ToLowerCopy(info.applicationName);
-        auto matchesToken = [&](const std::string& token) -> bool {
-            if (token.size() < 3)
+        // 2. Window class/name match against stream binary, app name, or ancestor process comm
+        //    (handles Chromium/Ardia/Electron audio service helpers and Flatpak/Wine sandboxes).
+        auto normalize = [](const std::string& s) -> std::string {
+            std::string out;
+            out.reserve(s.size());
+            for (unsigned char c : s)
+            {
+                if (std::isalnum(c))
+                    out.push_back(static_cast<char>(std::tolower(c)));
+            }
+            return out;
+        };
+
+        std::vector<std::string> streamTokens;
+        auto addToken = [&](const std::string& raw) {
+            const std::string norm = normalize(raw);
+            if (norm.size() >= 3)
+                streamTokens.push_back(norm);
+        };
+        addToken(BasenameLower(info.processBinary));
+        addToken(info.applicationName);
+        if (info.processId > 1)
+        {
+            int cur = info.processId;
+            for (int depth = 0; depth < 6 && cur > 1; ++depth)
+            {
+                addToken(ReadProcComm(cur));
+                const int parent = ReadProcPpid(cur);
+                if (parent <= 1 || parent == cur)
+                    break;
+                cur = parent;
+            }
+        }
+
+        auto matchesToken = [&](const std::string& rawTarget) -> bool {
+            const std::string target = normalize(rawTarget);
+            if (target.size() < 3)
                 return false;
-            if (!bin.empty() && (bin == token || bin.find(token) != std::string::npos || token.find(bin) != std::string::npos))
-                return true;
-            if (!app.empty() && (app == token || app.find(token) != std::string::npos || token.find(app) != std::string::npos))
-                return true;
+            for (const auto& tok : streamTokens)
+            {
+                if (tok == target || tok.find(target) != std::string::npos || target.find(tok) != std::string::npos)
+                    return true;
+            }
             return false;
         };
 
@@ -693,8 +728,14 @@ namespace MagicPodsCore
                 else if (objId == OBJ_IDLE_NOTIFICATION && opcode == 1)
                 {
                     // ext_idle_notification_v1.resumed()
-                    std::lock_guard<std::mutex> lock(_waylandIdleMutex);
-                    _waylandIsIdle = false;
+                    bool wasIdle = false;
+                    {
+                        std::lock_guard<std::mutex> lock(_waylandIdleMutex);
+                        wasIdle = _waylandIsIdle;
+                        _waylandIsIdle = false;
+                    }
+                    if (wasIdle && _callbacks.onUserActivity)
+                        _callbacks.onUserActivity();
                 }
 
                 pos += size;

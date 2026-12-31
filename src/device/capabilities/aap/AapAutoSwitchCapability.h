@@ -83,6 +83,9 @@ namespace MagicPodsCore
         std::atomic<bool> _remotePeerStreaming{false};
         std::chrono::steady_clock::time_point _remoteCallLatchUntil{};
         std::chrono::steady_clock::time_point _lastTakeoverFinishedAt{};
+        std::chrono::steady_clock::time_point _lastPreWarmAt{};
+        std::optional<uint32_t> _remotePeerIdleSeconds{};
+        std::chrono::steady_clock::time_point _remotePeerIdleSeenAt{};
         std::atomic<bool> _systemPowerTransition{false};
         std::unique_ptr<sdbus::IConnection> _systemBus{};
         sdbus::Slot _prepareForSleepSlot{};
@@ -106,9 +109,11 @@ namespace MagicPodsCore
         std::string LoadExtraPeersCsv() const;
         void SaveSettings(const AapAutoSwitchSettings& settings);
         void LatchRemoteCall(const char* source);
+        void SetOwnsConnection(bool owns);
         bool IsRemoteCallLatchActive() const;
         std::chrono::milliseconds GetRemoteCallLatchRemaining() const;
         void ScheduleLatchRetry(uint32_t streamIndex, std::chrono::milliseconds delay);
+        void TryPreWarmOnUserActivity();
         StreamIntent ResolveStreamIntent(uint32_t streamIndex) const;
         TakeoverPolicyDecision EvaluateStreamPolicy(uint32_t streamIndex, bool isConnected) const;
         void TriggerStreamEvaluation(uint32_t streamIndex);
